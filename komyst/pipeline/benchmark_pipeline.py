@@ -3921,11 +3921,23 @@ def run_benchmark(args):
                     chapter_names=glue_names, chapter_words=chapter_words, ocr_lang=ocr_lang)
                 if split != source:
                     group.canonical_source_text = split
+        # The provider call is one blocking step over every region, so without a
+        # per-batch tick the stage counter holds at 0 for the whole call and the UI
+        # has no rate to estimate from. Locally resolved regions are already done.
+        resolved_locally = len(translation_targets) - len(remote_index)
+        if hasattr(translator, "on_batch_progress"):
+            translator.on_batch_progress = lambda done, _total: emit_progress_v1(
+                stage_id="translation", phase="translation", status="running",
+                stage_current=min(resolved_locally + int(done), len(translation_targets)),
+                stage_total=len(translation_targets),
+            )
         remote = translator.translate_many(
             [str(getattr(translation_targets[i], "canonical_source_text", "") or translation_targets[i].text)
              for i in remote_index],
             force=args.force,
         ) if remote_index else []
+        if hasattr(translator, "on_batch_progress"):
+            translator.on_batch_progress = None
         translations = list(local)
         for i, value in zip(remote_index, remote or []):
             source = translation_targets[i].text

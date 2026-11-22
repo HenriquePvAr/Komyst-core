@@ -89,6 +89,25 @@ def test_measured_halo_and_outline_residue_capture_soft_glow_on_dark_backdrop():
     assert float(residue[mid_ring].mean()) >= 0.85
 
 
+def test_rows_on_one_filled_dark_balloon_are_not_separated_by_its_texture():
+    """White lettering inside a dark, striped balloon: the fill texture gave the
+    divider test unbroken horizontal ridges between every pair of rows, so each
+    row of one comment became its own region and was translated on its own."""
+    page = np.full((260, 420, 3), 238, dtype=np.uint8)
+    cv2.rectangle(page, (40, 40), (380, 220), (120, 88, 60), -1)
+    for stripe_y in range(44, 220, 4):  # the balloon's hatched fill
+        cv2.line(page, (40, stripe_y), (380, stripe_y), (132, 100, 72), 1)
+    rows = [(70, 70, 280, 30), (70, 112, 280, 30), (70, 154, 280, 30)]
+    for x, y, w, h in rows:  # white lettering printed on that one surface
+        for glyph_x in range(x, x + w, 22):
+            cv2.rectangle(page, (glyph_x, y + 4), (glyph_x + 12, y + h - 4), (250, 250, 250), -1)
+    lines = [_mk_line(f"linha {index}", box) for index, box in enumerate(rows)]
+    border = ob._balloon_border_mask(page, lines)
+    for index in range(len(rows) - 1):
+        group = types.SimpleNamespace(lines=[lines[index + 1]])
+        assert ob._border_separates(border, rows[index], group, image_bgr=page) is False
+
+
 def test_balloon_border_mask_separates_touching_double_balloons():
     page = np.full((260, 220, 3), 252, dtype=np.uint8)
     # Two stacked white balloons separated by an anti-aliased grey/dark border (luma ~105)

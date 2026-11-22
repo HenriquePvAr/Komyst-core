@@ -43,6 +43,7 @@ from komyst.ocr.ocr_engine import (
     COMMON_ENGLISH_WORDS as OCR_REPAIR_ENGLISH_WORDS,
     OCREngine,
     OCRLine,
+    _LATIN_FROM_CYRILLIC_LOOKALIKE,
     _normalize_russian_ocr_homoglyphs,
     assess_ocr_repair,
     clean_ocr_text,
@@ -4914,6 +4915,20 @@ def _text_columns(lines):
         columns.append([x1, x2, [line]])
     if len(columns) < 2 or any(len(members) < 2 for _, _, members in columns):
         return None
+    # A detector that cuts one printed row into fragments ("Всю ту любовь," /
+    # "которую" / "вы нам дарите...") hands this function the left halves as one
+    # apparent column and the right halves as another, so one centred paragraph is
+    # split down the middle; each half is then translated as its own sentence and
+    # drawn over the other. A column is a vertical stack, so no two of its lines
+    # can sit on the same printed row. Two that do are fragments the x-clustering
+    # swept into one column, which means these are not columns at all.
+    for _cx1, _cx2, members in columns:
+        for index, line in enumerate(members):
+            _lx, ly, _lw, lh = line.box
+            for other in members[index + 1:]:
+                _ox, oy, _ow, oh = other.box
+                if min(ly + lh, oy + oh) - max(ly, oy) >= 0.5 * max(1, min(lh, oh)):
+                    return None
     ordered = sorted((members for _, _, members in columns),
                      key=lambda members: (min(item.box[1] for item in members), min(item.box[0] for item in members)))
     return ordered
@@ -5209,7 +5224,12 @@ def _balloon_border_mask(image_bgr, lines):
     extent = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT])
     big[1:] = extent[1:] >= 3.0 * glyph
     thick_big = cv2.dilate(big[labels].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    return gray, thick_big
+    # The same big dark components, kept as labels: a filled dark balloon is one of
+    # them, and white lettering printed on it sits *inside* that component. Two
+    # lines on one such surface are in one balloon, whatever texture runs between
+    # them, so the divider test must not read that texture as a boundary.
+    surface = np.where(big[labels], labels, 0)
+    return gray, thick_big, surface
 
 
 def _poly_or_box_centroid(box, poly):
@@ -5371,12 +5391,32 @@ def _divider_separates_lines(image_bgr, box_a, box_b, poly_a=None, poly_b=None):
     return False
 
 
+def _lines_share_dark_surface(surface, box_a, box_b):
+    """True when both boxes are printed on the same big dark component (one balloon)."""
+    def label_under(box):
+        x, y, w, h = (int(v) for v in box)
+        patch = surface[max(0, y):max(0, y) + h, max(0, x):max(0, x) + w]
+        if patch.size == 0:
+            return 0
+        values, counts = np.unique(patch, return_counts=True)
+        keep = values != 0
+        if not keep.any():
+            return 0
+        values, counts = values[keep], counts[keep]
+        best = int(np.argmax(counts))
+        # The surface has to carry the lettering, not clip its corner.
+        return int(values[best]) if counts[best] >= 0.5 * patch.size else 0
+
+    a = label_under(box_a)
+    return bool(a) and a == label_under(box_b)
+
+
 def _border_separates(border, line_box, group, image_bgr=None, line_poly=None):
     """A long dark stroke or straight UI divider/card edge crosses the gap
     between ``line_box`` and the group's nearest line."""
     if border is None or not group.lines:
         return False
-    gray, big = border
+    gray, big, surface = border
     height, width = gray.shape
 
     def ring_p70(box):
@@ -5403,7 +5443,13 @@ def _border_separates(border, line_box, group, image_bgr=None, line_poly=None):
             )
         ),
     )
-    if image_bgr is not None and _divider_separates_lines(
+    # Lines printed on one filled dark surface (white lettering inside a dark
+    # balloon) are in the same balloon. Its fill texture gave the divider test
+    # unbroken horizontal ridges between every pair of rows, so each row of one
+    # comment became its own region, was translated as a sentence of its own and
+    # then had to fit a single row's box.
+    same_surface = _lines_share_dark_surface(surface, line_box, nearest.box)
+    if (not same_surface) and image_bgr is not None and _divider_separates_lines(
         image_bgr,
         nearest.box,
         line_box,
@@ -12258,7 +12304,6 @@ def _box_inside(inner, outer):
     )
 
 
-PORTUGUESE_ACCENTED_FOLD_TOKENS = {"SO"}
 PORTUGUESE_FOR_PREVIOUS_CONTEXT = {
     "COMO", "CONFORME", "ENQUANTO", "ONDE", "QUAIS", "QUAL",
     "QUANDO", "QUANTA", "QUANTAS", "QUANTO", "QUANTOS", "QUE", "QUEM", "SE",
@@ -12342,8 +12387,19 @@ def _translation_token_infos(text):
     return infos
 
 
-def _is_accented_portuguese_fold_token(info):
-    return info["has_diacritic"] and info["token"] in PORTUGUESE_ACCENTED_FOLD_TOKENS
+def _is_accented_portuguese_fold_token(info, candidate_echoes_source=False):
+    """A token the provider wrote with a diacritic is target-language, not residual English.
+
+    These checks compare accent-folded tokens, so "comê-la" folds to COME and matches the
+    English vocabulary. English spells no word with a Portuguese diacritic, so the mark the
+    provider itself wrote is the evidence -- no list of which accented words are allowed.
+
+    A candidate that folds back onto the whole source is the one exception: there nothing
+    was translated and a lone mark ("HELL" -> "HÉLL") is an artifact, not target language.
+    """
+    if not info["has_diacritic"]:
+        return False
+    return not candidate_echoes_source
 
 
 def _is_portuguese_for_context_bridge_token(token):
@@ -12367,10 +12423,10 @@ def _has_portuguese_for_left_context(tokens, index):
     return False
 
 
-def _is_portuguese_folded_token(token_infos, index):
+def _is_portuguese_folded_token(token_infos, index, candidate_echoes_source=False):
     info = token_infos[index]
     token = info["token"]
-    if _is_accented_portuguese_fold_token(info):
+    if _is_accented_portuguese_fold_token(info, candidate_echoes_source):
         return True
     if token != "FOR":
         return False
@@ -12412,13 +12468,13 @@ def _is_portuguese_folded_token(token_infos, index):
     return False
 
 
-def _is_english_residual_candidate(token_infos, index, vocabulary):
+def _is_english_residual_candidate(token_infos, index, vocabulary, candidate_echoes_source=False):
     token = token_infos[index]["token"]
     if token not in vocabulary:
         return False
     if _is_token_inside_hyphenated_entity_fragment(token_infos, index):
         return False
-    return not _is_portuguese_folded_token(token_infos, index)
+    return not _is_portuguese_folded_token(token_infos, index, candidate_echoes_source)
 
 
 def _is_token_inside_hyphenated_entity_fragment(token_infos, index):
@@ -12641,6 +12697,19 @@ def _required_name_span_is_hard_authority(span):
 _QUOTED_PHRASE_RE = re.compile(r'"([^"\r\n]+)"|“([^”\r\n]+)”|«([^»\r\n]+)»')
 
 
+def _confusable_script_fold(text):
+    """Comparison key in which a Cyrillic glyph equals the Latin letter it is drawn as.
+
+    A Latin title lettered inside Russian art is read partly in the surrounding alphabet
+    ("You Raise Ме Up"). It is the same quote; only the code point differs. Comparing the
+    raw strings sees two different quotes and the preserved title turns into "residual
+    English", so the whole region loses its translation.
+    """
+    return "".join(
+        _LATIN_FROM_CYRILLIC_LOOKALIKE.get(char, char) for char in str(text or "")
+    )
+
+
 def _preserved_quoted_token_indices(source_text, translated_text, translated_infos):
     """Token indices in ``translated_infos`` belonging to a quoted phrase preserved verbatim.
 
@@ -12656,7 +12725,7 @@ def _preserved_quoted_token_indices(source_text, translated_text, translated_inf
     src_quoted = set()
     for match in _QUOTED_PHRASE_RE.finditer(src):
         inner = next((g for g in match.groups() if g is not None), "")
-        norm = re.sub(r"\s+", " ", inner.strip()).upper()
+        norm = _confusable_script_fold(re.sub(r"\s+", " ", inner.strip()).upper())
         if norm:
             src_quoted.add(norm)
     if not src_quoted:
@@ -12668,7 +12737,7 @@ def _preserved_quoted_token_indices(source_text, translated_text, translated_inf
     matched_dst_spans = []
     for match in _QUOTED_PHRASE_RE.finditer(dst):
         inner = next((g for g in match.groups() if g is not None), "")
-        norm = re.sub(r"\s+", " ", inner.strip()).upper()
+        norm = _confusable_script_fold(re.sub(r"\s+", " ", inner.strip()).upper())
         if norm and norm in src_quoted:
             matched_dst_spans.append(match.span())
     if not matched_dst_spans:
@@ -12740,6 +12809,11 @@ def validate_translation_text(
         return False, "proper_name_altered:" + ",".join(altered_names[:6])
     translatable_context = classification in {"speech", "thought", "narration", "unknown"}
     portuguese_hits = sum(token in PORTUGUESE_MARKERS for token in translated_tokens)
+    # A candidate that folds back onto the whole source was never translated, so a stray
+    # diacritic in it ("HELL" -> "HÉLL") is an artifact, not a target-language word.
+    candidate_echoes_source = bool(source_text) and _normalized_translation_text(
+        translated
+    ) == _normalized_translation_text(source_text)
     target_language_signal = portuguese_hits or any(
         info["has_diacritic"] for info in translated_infos
     )
@@ -12803,7 +12877,7 @@ def validate_translation_text(
             token in COMMON_ENGLISH_WORDS
             and token in source_tokens
             and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
-            and not _is_portuguese_folded_token(translated_infos, index)
+            and not _is_portuguese_folded_token(translated_infos, index, candidate_echoes_source)
         ):
             forbidden.append(token)
 
@@ -12815,7 +12889,7 @@ def validate_translation_text(
             and token in COMMON_ENGLISH_WORDS
             and token not in {"A", "I", "O", "E"}
             and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
-            and not _is_portuguese_folded_token(translated_infos, index)
+            and not _is_portuguese_folded_token(translated_infos, index, candidate_echoes_source)
         ):
             current_run += 1
             longest_english_run = max(longest_english_run, current_run)
@@ -12837,7 +12911,7 @@ def validate_translation_text(
         and token in SOURCE_PRESERVED_ENGLISH_PHRASE_WORDS
         and token not in allowed_names
         and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
-        and not _is_portuguese_folded_token(translated_infos, index)
+        and not _is_portuguese_folded_token(translated_infos, index, candidate_echoes_source)
     ]
     if (
         translatable_context
@@ -12895,6 +12969,7 @@ def validate_translation_text(
             translated_infos,
             index,
             RESIDUAL_TRANSLATION_ENGLISH_WORDS,
+            candidate_echoes_source,
         )
     ]
     residual_unique = sorted(set(residual_english_tokens))
@@ -12943,7 +13018,7 @@ def validate_translation_text(
             and token not in PORTUGUESE_MARKERS
             and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
             and not _in_preserved_hyphenated_compound(translated_infos, index)
-            and not _is_portuguese_folded_token(translated_infos, index)
+            and not _is_portuguese_folded_token(translated_infos, index, candidate_echoes_source)
             and _looks_like_inflected_english_token(token)
         }
     )
@@ -12976,7 +13051,7 @@ def validate_translation_text(
         if token in COMMON_ENGLISH_WORDS
         and token not in {"I"}
         and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
-        and not _is_portuguese_folded_token(translated_infos, index)
+        and not _is_portuguese_folded_token(translated_infos, index, candidate_echoes_source)
     ]
     if (
         source_english_tokens
@@ -12989,7 +13064,7 @@ def validate_translation_text(
     if (
         len(translated_tokens) == 1
         and translated_tokens[0] in COMMON_ENGLISH_WORDS
-        and not _is_portuguese_folded_token(translated_infos, 0)
+        and not _is_portuguese_folded_token(translated_infos, 0, candidate_echoes_source)
     ):
         return False, "untranslated_single_english_token"
 
@@ -14725,7 +14800,7 @@ def _long_stroke_halo_barrier(original_bgr, group, base_mask):
     border = _balloon_border_mask(original_bgr[y0:y1, x0:x1], lines)
     if border is None:
         return None
-    gray, long_strokes = border
+    gray, long_strokes, _surface = border
     owned = base_arr[y0:y1, x0:x1] > 0
     owned_u8 = owned.astype(np.uint8)
     near = cv2.dilate(owned_u8, np.ones((11, 11), np.uint8)) > 0

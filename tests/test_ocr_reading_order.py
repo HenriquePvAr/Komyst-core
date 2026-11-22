@@ -204,6 +204,25 @@ class ColumnReadingOrderTests(unittest.TestCase):
         ]
         self.assertEqual(_ordered_text(lines), "UME- KUN?! WHAT A COINCI- DENCE..")
 
+    def test_detector_fragments_of_two_rows_are_not_read_as_two_columns(self):
+        """Real geometry from a tiled page: the detector cut each of two centred
+        rows into pieces. Clustering by x then put the left pieces in one column
+        and the right pieces in another, so one paragraph was split down the
+        middle, translated as two sentences and drawn overlapping. A column is a
+        vertical stack, so two of its lines never share a row."""
+        lines = [
+            _line("ALL THE LOVE,", (38, 1718, 201, 45)),
+            _line("THAT", (229, 1725, 123, 35)),
+            _line("YOU GIVE US, WE RETURN", (338, 1719, 346, 46)),
+            _line("A HUNDREDFOLD.", (92, 1762, 288, 39)),
+            _line("SEE YOU SOON!", (372, 1758, 256, 45)),
+        ]
+        self.assertEqual(
+            _ordered_text(lines),
+            "ALL THE LOVE, THAT YOU GIVE US, WE RETURN "
+            "A HUNDREDFOLD. SEE YOU SOON!",
+        )
+
     def test_centred_lines_of_one_column_keep_row_order(self):
         lines = [
             _line("IF WE WANT", (100, 100, 120, 20)),

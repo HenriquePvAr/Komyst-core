@@ -687,6 +687,10 @@ class KomystBackendTranslationProvider:
         }
         self._name_overrides: list[tuple[str, str]] = []
         self.source_lang = "EN"
+        # Called with (items_finished, items_total) after each provider batch so the
+        # pipeline can tick a counter. Without it the whole stage is one blocking call
+        # and the UI holds 0/N for minutes with no rate to estimate from.
+        self.on_batch_progress = None
 
     def set_source_language(self, code):
         """Source language sent with every batch (ISO 639-1, upper case); English by default."""
@@ -890,6 +894,7 @@ class KomystBackendTranslationProvider:
             raise SystemicTranslationFailure("reservation_missing")
         self._record_reservation(job_id, reservation_id, request_id=request_id)
         translated_responses = []
+        finished = 0
         for sub_request in responses:
             try:
                 translated_responses.append(self._translate_batch_with_reservation(
@@ -898,6 +903,12 @@ class KomystBackendTranslationProvider:
             except BackendTranslationError as exc:
                 raise_if_systemic_translation_failure(exc)
                 raise
+            finished += len(sub_request.items)
+            if callable(self.on_batch_progress):
+                try:
+                    self.on_batch_progress(finished, len(items))
+                except Exception:  # noqa: BLE001 - a counter must never fail a paid batch
+                    pass
         self.stats.update({"request_id": request_id, "job_id": job_id,
                            "translation_results": len(items),
                            "translation_batches": len(translated_responses)})

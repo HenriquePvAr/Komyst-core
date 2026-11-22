@@ -3021,6 +3021,39 @@ class OCRQualityRegressionTests(unittest.TestCase):
                     group.quality_reasons,
                 )
 
+    def test_accented_target_word_is_not_residual_english(self):
+        """"comê-la" folds to COME; an accent the provider wrote is not English."""
+        valid, reason = validate_translation_text(
+            "На фото желе. "
+            "Я собираюсь "
+            "съесть его.",
+            "Na foto, a gelatina. Vou comê-la sozinha.",
+            "narration",
+            [],
+        )
+        self.assertTrue(valid, reason)
+
+    def test_quoted_title_read_in_the_source_alphabet_is_still_preserved(self):
+        """An OCR reads a Latin title partly in Cyrillic; it is the same quote."""
+        valid, reason = validate_translation_text(
+            "Нет, пожалуйста, "
+            "послушайте "
+            "«You Raise Ме Up».",
+            "Não, por favor, ouça “You Raise Me Up”.",
+            "narration",
+            [],
+        )
+        self.assertTrue(valid, reason)
+
+    def test_untranslated_english_body_is_still_rejected(self):
+        valid, reason = validate_translation_text(
+            "Привет, это Уджу!",
+            "Hello, this is the news of today for all of you",
+            "speech",
+            [],
+        )
+        self.assertFalse(valid, reason)
+
     def test_residual_english_validation_reasons_are_reported_as_mixed_items(self):
         reasons = [
             "mixed_language_tokens:HERE",

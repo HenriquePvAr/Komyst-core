@@ -425,6 +425,16 @@ Os eventos canônicos `translation` e `rendering` mapeiam para `translate` e `re
 O ETA usa contadores canônicos da etapa e suspende a estimativa após 120 segundos sem evento;
 heartbeat do runner não renova artificialmente a data de progresso.
 
+A etapa `translation` é uma única chamada bloqueante sobre todas as regiões, então o contador
+ficava em `0/N` do começo ao fim dela — e como a estimativa só existe com `0 < current < total`,
+essa etapa nunca tinha ETA. O provedor em lotes
+(`KomystBackendTranslationProvider.on_batch_progress`, chamado com `(itens_prontos, itens_total)`
+ao fim de cada lote) agora avisa a cada lote, e o pipeline soma as regiões já resolvidas
+localmente antes de emitir (`benchmark_pipeline`, antes de `translate_many`). Uma falha do
+callback nunca derruba um lote pago. **Medido** no capítulo russo de referência: o contador saiu
+de `0/222` parado por 5 min 12 s para `0 → 100 → 200 → 222` em 6 s. A fase de retentativas
+continua sem contador próprio: restam ~90 s sem evento até a renderização começar a emitir.
+
 `GET /api/ui/sources/preview/{source_key}` exige o principal da UI e aceita somente as três
 chaves de `SUPPORTED_SOURCE_URLS`. `komyst.ui.source_previews` mantém cache local com TTL de
 60 segundos, uma captura por chave em voo e um único navegador de captura por vez. Reutiliza
@@ -1762,6 +1772,21 @@ Nona passada (cap. 33 de *A Wimp's Tower Strategy Guide* com DeepL, 2026-10-24, 
   (`post_render_ocr.residual_source_tokens`) é reenviado uma vez ao provider nomeando os tokens
   (`_retry_residual_source_translations`, `retry_type=residual_source`); o candidato só é aceito
   se os tokens sumirem.
+- Falso positivo de inglês residual (corrigido em 2026-11-22): as regras comparam tokens com o
+  acento removido, então `comê-la` dobra em `COME`, que está no vocabulário inglês. A tradução
+  inteira era descartada e `_finalize_translation_failure` preservava o original — numa fonte
+  não latina isso devolve a página em russo ao leitor. `_is_accented_portuguese_fold_token`
+  aceitava acento só para os tokens de `PORTUGUESE_ACCENTED_FOLD_TOKENS`, que continha uma única
+  palavra (`SO`). Hoje o acento que o provedor escreveu é a evidência (inglês não grafa acento
+  português), **exceto** quando o candidato inteiro dobra sobre a fonte
+  (`candidate_echoes_source`): aí nada foi traduzido e um acento solto é artefato
+  (`HELL` → `HÉLL` continua rejeitado). O guarda é passado só às regras de inglês residual, não
+  ao `target_language_signal` global.
+- Citação preservada lida em dois alfabetos: `_preserved_quoted_token_indices` comparava os
+  trechos entre aspas da fonte e do candidato por código de caractere, e um OCR russo lê parte de
+  um título latino em cirílico (`«You Raise Ме Up»`). As duas pontas passam por
+  `_confusable_script_fold` (mapa `_LATIN_FROM_CYRILLIC_LOOKALIKE`), que compara ignorando qual
+  alfabeto desenhou o glifo. Sem isso a citação virava `mixed_language_tokens:UP,YOU`.
 
 Fidelidade tipográfica (mesma data, **IMPLEMENTADO**):
 
@@ -1933,7 +1958,30 @@ Décima primeira passada (reconstrução e regiões restantes, 2026-10-25, **IMP
   linhas sobre fundo claro separadas por um traço escuro longo (borda de balão,
   `_balloon_border_mask`/`_border_separates`) não se juntam, e um grupo cujas linhas formam
   colunas (`_text_columns`) é dividido em um grupo por coluna (balão duplo com interior branco
-  comum). Classificação: roda sobre o texto já reparado ("...AREONEUGLY" deixou de virar SFX);
+  comum). Duas correções de 2026-11-22, ambas causa de texto **infiel**, não só de layout:
+  - **Linha partida lida como duas colunas.** Em página alta o OCR ladrilha a imagem, e nessa
+    escala o detector corta uma linha impressa em pedaços. `_text_columns` então agrupava os
+    pedaços da esquerda numa coluna e os da direita noutra: um parágrafo centralizado era
+    partido ao meio, cada metade virava uma frase traduzida por conta própria e as duas eram
+    desenhadas sobrepostas. Como `reading_order` também chama `_text_columns`, a ordem de
+    leitura saía trocada junto. Regra nova, dentro de `_text_columns`: **uma coluna é uma pilha
+    vertical, então duas linhas dela nunca ficam na mesma linha impressa** (sobreposição
+    vertical >= 50% da menor altura). Colunas legítimas de balão duplo não têm duas linhas na
+    mesma altura e continuam sendo divididas.
+  - **Textura do balão escuro lida como divisor.** `_balloon_border_mask` marca componentes
+    escuros grandes, e o preenchimento de um balão escuro é um deles; com letra branca sobre
+    fundo listrado, `_divider_separates_lines` achava cristas horizontais contínuas entre todas
+    as linhas, então cada linha de um comentário virava uma região, era traduzida sozinha e
+    tinha de caber numa faixa só (origem do `text_does_not_fit_region` que preservava o
+    original). A máscara passa a devolver também `surface` (os mesmos componentes grandes, como
+    rótulos) e `_lines_share_dark_surface` dispensa o teste de divisor quando as duas caixas
+    estão sobre o **mesmo** componente, cobrindo >= 50% de cada caixa. Em texto escuro sobre
+    papel claro os componentes sob a caixa são os próprios glifos, pequenos, fora de `surface`:
+    comportamento inalterado.
+
+  Medido no capítulo russo de referência: 255 → 240 regiões, 446,8 s → 400,8 s,
+  `translation_not_rendered_after_validation` e `residual_source_language_after_retries`
+  zerados. Classificação: roda sobre o texto já reparado ("...AREONEUGLY" deixou de virar SFX);
   som do glossário dentro de balão continua fala; placa colorida com frase não é decorativa;
   contração sujeito+verbo ("I'M", "THAT'S"; `'S` só após pronome) conta como marca de oração em
   `weak_label_semantic_promotion_allowed`, e uma oração pontuada sobre fundo saturado é legenda

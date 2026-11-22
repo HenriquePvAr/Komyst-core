@@ -119,6 +119,49 @@ def test_translate_many_splits_large_logical_batch_and_reuses_reservation(tmp_pa
     assert backend.reserve_count == 1
 
 
+def test_translate_many_ticks_progress_after_each_batch(tmp_path: Path):
+    """Without a per-batch tick the stage counter holds at 0 for the whole call."""
+    job_id = "job-progress"
+    AuthEnvelopeStore(tmp_path).seal(job_id, tok())
+    provider = KomystBackendTranslationProvider(runtime_root=tmp_path, backend=MockBackendClient())
+    seen = []
+    provider.on_batch_progress = lambda done, total: seen.append((done, total))
+    old_job, old_request = os.environ.get("KOMYST_JOB_ID"), os.environ.get("KOMYST_REQUEST_ID")
+    os.environ["KOMYST_JOB_ID"] = job_id
+    os.environ["KOMYST_REQUEST_ID"] = "translation:progress"
+    try:
+        provider.translate_many(["x" * 4000] * 35)
+    finally:
+        if old_job is None: os.environ.pop("KOMYST_JOB_ID", None)
+        else: os.environ["KOMYST_JOB_ID"] = old_job
+        if old_request is None: os.environ.pop("KOMYST_REQUEST_ID", None)
+        else: os.environ["KOMYST_REQUEST_ID"] = old_request
+    assert len(seen) == 2, seen
+    assert [done for done, _total in seen] == sorted(done for done, _total in seen)
+    assert seen[-1] == (35, 35)
+
+
+def test_batch_progress_failure_never_breaks_a_paid_batch(tmp_path: Path):
+    job_id = "job-progress-raises"
+    AuthEnvelopeStore(tmp_path).seal(job_id, tok())
+    provider = KomystBackendTranslationProvider(runtime_root=tmp_path, backend=MockBackendClient())
+
+    def explode(_done, _total):
+        raise RuntimeError("counter is not the job")
+
+    provider.on_batch_progress = explode
+    old_job, old_request = os.environ.get("KOMYST_JOB_ID"), os.environ.get("KOMYST_REQUEST_ID")
+    os.environ["KOMYST_JOB_ID"] = job_id
+    os.environ["KOMYST_REQUEST_ID"] = "translation:raises"
+    try:
+        assert len(provider.translate_many(["a", "b"])) == 2
+    finally:
+        if old_job is None: os.environ.pop("KOMYST_JOB_ID", None)
+        else: os.environ["KOMYST_JOB_ID"] = old_job
+        if old_request is None: os.environ.pop("KOMYST_REQUEST_ID", None)
+        else: os.environ["KOMYST_REQUEST_ID"] = old_request
+
+
 def test_translate_many_consumes_after_all_batches_and_local_result_are_durable(tmp_path: Path, monkeypatch):
     class FinalizationCaptureBackend(MockBackendClient):
         def __init__(self):

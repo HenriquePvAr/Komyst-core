@@ -289,7 +289,10 @@ ao voltar à aba. O tempo restante é uma estimativa **da etapa atual**, calcula
 progresso suficiente; se os eventos pararem, o painel informa que aguarda atualização. Quando
 ainda não há ritmo para estimar, o painel diz o que a etapa está fazendo: **"Finalizando esta
 etapa…"** quando o contador já chegou ao fim, e **"Etapa em andamento há …"** quando a etapa só
-avança depois que o primeiro lote termina (a tradução, por exemplo).
+avança depois que o primeiro lote termina. A tradução avança a cada lote enviado, então ela
+mostra o contador andando e o tempo restante. Depois que o contador dela chega ao fim, o Komyst
+ainda revisa e refaz as traduções que não passaram na conferência: nesse trecho o contador da
+tradução fica parado até a etapa de reconstrução começar a avançar.
 
 Em **Fontes**, as miniaturas são capturas novas dos sites públicos, atualizadas a cada minuto
 enquanto a aba está aberta e visível. Em caso de falha, a última prévia continua na tela até a
