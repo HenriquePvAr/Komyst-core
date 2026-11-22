@@ -1,6 +1,6 @@
 # Komyst — Guia do Usuário
 
-> **Base verificada:** `2d8a929` · **Revisado em:** 2026-11-17 · Idioma original reverificado sobre `dev` (`885a237`) em 2026-11-03; glossário de nomes verificado sobre `22f595d` (feat/GLOSSARY-01), integrado em `main`
+> **Base verificada:** `8980181` · **Revisado em:** 2026-11-22 · Idioma original reverificado sobre `dev` (`885a237`) em 2026-11-03; glossário de nomes verificado sobre `22f595d` (feat/GLOSSARY-01), integrado em `main`
 > Cor do lettering reverificada sobre `dev` (`579d842`) em job REF-A de 65 páginas em 2026-11-17; resíduos do título original continuam em revisão.
 > **Para quem é:** Scans, tradutores, editores e testadores da Beta. Nenhum conhecimento
 > técnico é necessário.
@@ -140,6 +140,11 @@ Na tela de acesso você verá:
 Se você ainda não tem conta, use **Criar conta** e confirme o endereço pelo e-mail. A
 confirmação não faz login automaticamente: depois da mensagem de confirmação, volte ao Komyst
 e entre com seu e-mail e senha.
+
+Para criar a conta é preciso marcar duas caixas: **Li e aceito os Termos de Uso e a Política de
+Privacidade** (os dois nomes abrem os documentos em outra aba) e **Declaro ter 18 anos ou mais,
+ou ter autorização do meu responsável legal**. Sem as duas, aparece a mensagem *Para criar a
+conta, aceite os termos e confirme a idade.* Quem já tem conta entra normalmente, sem essas caixas.
 
 O callback de autenticação usado pelo aplicativo é local:
 `http://127.0.0.1:8080/auth/callback`. Abra a mensagem no mesmo computador em que o Komyst está
@@ -729,7 +734,15 @@ precisa marcar as duas confirmações (permissão para publicar e revisão do re
 
 ## 19. Configurações
 
-A tela tem só duas partes:
+A tela tem estas partes:
+
+- **Privacidade e dados** (só aparece com você conectado) — links para a **Política de
+  Privacidade** e os **Termos de Uso**, o botão **Baixar meus dados** (salva o arquivo
+  `komyst-meus-dados.json`) e o botão **Excluir minha conta** (pede que você digite seu e-mail e
+  só então libera **Excluir definitivamente**; não pode ser desfeito). **PARCIAL:** os dois
+  botões dependem de uma atualização do servidor que ainda não foi publicada; até lá eles
+  mostram *Não foi possível gerar seus dados agora…* ou *Não foi possível excluir a conta
+  agora…* e nada é alterado;
 
 - **Anúncios** — **Anúncios passivos**: com eles ligados, você pode usar YK diários; YK
   permanentes continuam disponíveis com os anúncios desligados;

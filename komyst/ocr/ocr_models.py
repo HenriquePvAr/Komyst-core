@@ -215,7 +215,8 @@ def ensure_model(lang: str, *, force: bool = False) -> Path | None:
     Para os demais, baixa se não existir (ou se ``force=True``).
     Lança RuntimeError se o download falhar ou a SHA não bater.
 
-    SHA-256 em branco no catálogo desabilita a verificação (modelo em preview).
+    SHA-256 em branco no catálogo recusa o download (fail closed) antes de qualquer
+    requisição de rede; arquivos já presentes em disco não são afetados.
     """
     norm = str(lang or "").strip().lower()
     if norm in _BUNDLED_LANGS:
@@ -227,6 +228,12 @@ def ensure_model(lang: str, *, force: bool = False) -> Path | None:
     assert dest is not None
     if not force and dest.exists():
         return dest
+    if not (entry.get("sha256") or "").strip():
+        # Fail closed: never fetch a model we cannot verify.
+        raise RuntimeError(
+            f"ocr_models: modelo {entry['label']} para idioma {norm!r} sem SHA-256 "
+            "no catálogo; download recusado por falta de verificação de integridade"
+        )
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = entry["url"]
     # Download do tar e extração simples do .onnx embutido

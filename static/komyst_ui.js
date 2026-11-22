@@ -9723,6 +9723,90 @@
       error.textContent = contactErrorText(errorValue); error.hidden = false;
     } finally { button.disabled = false; button.textContent = 'Enviar feedback'; }
   });
+  // LGPD: Configurações > Privacidade e dados. Usa o cliente de Edge Functions já existente
+  // (__komystControlPlane.call), o toast e o botão Sair existentes; visível só com sessão.
+  const PRIVACY_EXPORT_ERROR = 'Não foi possível gerar seus dados agora. Tente novamente mais tarde.';
+  const PRIVACY_DELETE_ERROR = 'Não foi possível excluir a conta agora. Tente novamente mais tarde ou fale com o suporte.';
+  let privacySignedEmail = '';
+  async function loadSignedEmail() {
+    try {
+      const getEmail = getGlobal('__komystCurrentUserEmail');
+      return typeof getEmail === 'function' ? String(await getEmail() || '') : '';
+    } catch (_) { return ''; }
+  }
+  function privacyEmailMatches(typed, signed) {
+    const a = String(typed || '').trim().toLowerCase();
+    return Boolean(a) && Boolean(signed) && a === String(signed).trim().toLowerCase();
+  }
+  function setPrivacyError(message) {
+    const box = $('#privacyError');
+    if (!box) return;
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+  function syncPrivacyDataSection() {
+    const section = $('#privacyDataSettings');
+    if (section) section.hidden = !isCanonicalCommunityAuthenticated();
+  }
+  function updatePrivacyDeleteState() {
+    const confirmButton = $('#privacyDeleteConfirmBtn');
+    if (confirmButton) confirmButton.disabled = !privacyEmailMatches($('#privacyDeleteEmail')?.value, privacySignedEmail);
+  }
+  $('#privacyExportBtn')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    setPrivacyError('');
+    try {
+      const payload = await window.__komystControlPlane.call('data-export', {});
+      const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'komyst-meus-dados.json';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (_) {
+      setPrivacyError(PRIVACY_EXPORT_ERROR);
+    } finally { button.disabled = false; }
+  });
+  $('#privacyDeleteOpenBtn')?.addEventListener('click', async () => {
+    setPrivacyError('');
+    $('#privacyDeletePanel').hidden = false;
+    $('#privacyDeleteEmail').value = '';
+    privacySignedEmail = await loadSignedEmail();
+    updatePrivacyDeleteState();
+    $('#privacyDeleteEmail').focus();
+  });
+  $('#privacyDeleteEmail')?.addEventListener('input', updatePrivacyDeleteState);
+  $('#privacyDeleteCancelBtn')?.addEventListener('click', () => {
+    $('#privacyDeleteEmail').value = '';
+    $('#privacyDeletePanel').hidden = true;
+    setPrivacyError('');
+  });
+  $('#privacyDeleteConfirmBtn')?.addEventListener('click', async () => {
+    const typed = String($('#privacyDeleteEmail')?.value || '').trim();
+    const confirmButton = $('#privacyDeleteConfirmBtn');
+    confirmButton.disabled = true;
+    setPrivacyError('');
+    try {
+      // Re-read the signed-in e-mail at confirm time; the typed value must still match it.
+      const signed = await loadSignedEmail();
+      if (!privacyEmailMatches(typed, signed)) throw new Error('confirm_email_mismatch');
+      const result = await window.__komystControlPlane.call('account-delete', {confirm_email: typed});
+      if (result?.status !== 'deleted') throw new Error('unexpected_status');
+    } catch (_) {
+      setPrivacyError(PRIVACY_DELETE_ERROR);
+      updatePrivacyDeleteState();
+      return;
+    }
+    $('#privacyDeleteEmail').value = '';
+    $('#privacyDeletePanel').hidden = true;
+    showToast('Conta excluída.', 'ok');
+    $('#authLogoutBtn')?.click();
+  });
+  syncPrivacyDataSection();
+  window.addEventListener('komyst-auth-changed', syncPrivacyDataSection);
   $('#interfaceLanguageSelect')?.addEventListener('change', event => {
     window.KomystI18n?.setLanguage(event.target.value);
   });

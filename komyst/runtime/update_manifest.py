@@ -529,7 +529,7 @@ def extract_package(package_path: Path, destination: Path) -> Path:
         destination.mkdir(parents=True, exist_ok=True)
         for info, relative in entries:
             target = (destination / relative)
-            if not str(target.resolve()).startswith(str(resolved_root)):
+            if not target.resolve().is_relative_to(resolved_root):
                 raise UnsafeArchive(f"archive entry escapes the destination: {info.filename!r}")
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)

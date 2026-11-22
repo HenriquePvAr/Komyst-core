@@ -653,6 +653,16 @@ def _prewarm_learned_inpainter(ocr_lang: str = "en"):
     thread = threading.Thread(target=load, name="lama-prewarm", daemon=True)
     thread.start()
 
+    def load_reocr() -> None:
+        try:
+            from komyst.ocr.ocr_balloon import prewarm_reocr_engines
+
+            prewarm_reocr_engines(ocr_lang)
+        except Exception:  # noqa: BLE001 - warm-up only
+            pass
+
+    threading.Thread(target=load_reocr, name="reocr-prewarm", daemon=True).start()
+
     from komyst.ocr import ocr_models
     from komyst.ocr.residual_sweep import sweep_mode
 

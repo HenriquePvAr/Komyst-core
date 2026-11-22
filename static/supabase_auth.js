@@ -159,7 +159,7 @@ export async function currentUserEmail() {
   return data?.user?.email || '';
 }
 
-export async function signUp(email, password) {
+export async function signUp(email, password, options = {}) {
   const client = await getSupabaseClient();
   if (!client) throw new Error('supabase not configured');
   // Signup confirmation verifies the address; product UX intentionally asks the
@@ -168,7 +168,8 @@ export async function signUp(email, password) {
   // verifier, so it must not be treated as a session callback.
   const redirectTo = `${window.location.origin}/auth/callback?email_confirmation=signup`;
   const { data, error } = await client.auth.signUp({
-    email, password, options: { emailRedirectTo: redirectTo },
+    // ``data`` carries the accepted terms/privacy versions into the user's metadata.
+    email, password, options: { emailRedirectTo: redirectTo, data: options.data || {} },
   });
   if (error) throw error;
   return { needsConfirmation: !data.session };

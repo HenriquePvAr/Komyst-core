@@ -1128,6 +1128,18 @@
   .publication-pending{border:1px solid rgba(201,162,39,.55); color:var(--paper); background:rgba(201,162,39,.08); border-radius:3px; padding:10px 12px; margin:10px 0 14px; font-size:12px; line-height:1.55;}
   .publication-confirm{display:flex; gap:8px; align-items:flex-start; color:var(--muted); font-size:12px; line-height:1.45; margin:4px 0 12px;}
   .publication-confirm input{margin-top:3px; accent-color:var(--gold);}
+  /* LGPD: consentimento no cadastro e seção Privacidade e dados (Configurações). */
+  .auth-legal-field[hidden],#privacyDataSettings[hidden],#privacyDeletePanel[hidden],#privacyError[hidden]{display:none!important;}
+  .auth-legal-field{display:flex; flex-direction:column; gap:10px; margin:2px 0 4px;}
+  .auth-legal-check{display:flex; gap:9px; align-items:flex-start; color:var(--auth-dim, #aaa39d); font-size:12.5px; line-height:1.45;}
+  .auth-legal-check input{margin-top:3px; accent-color:var(--gold);}
+  .auth-legal-check a{color:inherit; text-decoration:underline;}
+  .auth-legal-note{margin:0 0 0 24px; font-size:11px; line-height:1.45; color:#8f8780;}
+  .privacy-links{display:flex; flex-wrap:wrap; gap:14px;}
+  .privacy-link{color:var(--gold); font-size:12px;}
+  .privacy-delete-panel{display:flex; flex-direction:column; gap:10px; padding:14px; border:1px solid rgba(197,55,44,.45); border-radius:6px;}
+  .privacy-delete-panel input{width:100%; background:var(--ink-soft); border:1px solid var(--line); color:var(--paper); padding:9px;}
+  .privacy-delete-actions{display:flex; flex-wrap:wrap; gap:10px;}
   .publication-error{border:1px solid rgba(197,55,44,.55); color:#f0aaa2; background:rgba(197,55,44,.1); border-radius:3px; padding:9px 10px; font-size:12px; margin-bottom:10px;}
   .publication-card .sc-modal-actions{justify-content:flex-end;}
   .char-count{

@@ -1085,6 +1085,17 @@ tradutor.
   por esse gate, ele não pode vencer a comparação de preenchimentos e o LaMa é julgado no lugar
   (`_apply_cleanup_mask`). O estilo de exibição `ink_display` (fonte alta com contorno) só vale
   para legendas com geometria de exibição; comentários pequenos mantêm o estilo de diálogo.
+- Cascata de limpeza: estratégias que repetem o veredito de `primary` são puladas
+  (`_STRATEGIES_REPEATING_PRIMARY`): em 28 rodadas reais (1.014 grupos com cascata),
+  `conservative`/`glyph_overlay`/`caption_overlay` devolveram o mesmo motivo em 118/118 casos de
+  `GLYPH_ART_BOUNDARY_UNCERTAIN` e `conservative` em 179/179 de
+  `broad_mask_rejected_on_nonuniform_background` e 23/23 de `no_conservative_text_components`,
+  sem nunca produzir o resultado aceito. `source_scoped` e o último recurso continuam.
+- Aquecimento: além do LaMa, o motor de releitura é construído e executado uma vez em segundo
+  plano após o OCR (`prewarm_reocr_engines`), e sua criação tem trava (dois workers construíam
+  cada um o seu). O cache de releitura vive no objeto do motor.
+- Peso da fonte: papel `narration_box` (cadeia só de fontes negrito) com traço medido
+  fino/leve/regular e confiança suficiente usa a cadeia regular de `story_caption`.
 - Desempenho da limpeza: `_component_text_mask` guarda a máscara por grupo (chave = pixels, área
   permitida e linhas; entrada alterada recalcula) e `_reocr_crop_candidates_cached` reaproveita a
   leitura OCR de recortes idênticos na verificação de resíduo. Numa página com 7 tentativas por
@@ -3198,6 +3209,40 @@ SUPABASE_PUBLISHABLE_KEY=<sua-publishable-key>
 Referência completa por variável: [`docs/CONFIGURATION.md`](../CONFIGURATION.md).
 
 ## 23. Modelo de segurança
+
+**Endurecimento de 2026-11-22 (auditoria em `docs/audit/AUDITORIA_2026-11-22.md`):**
+
+- `update_manifest.py`: a contenção da extração usa `Path.is_relative_to` (o teste por prefixo de
+  texto aceitava um diretório irmão cujo nome começava igual ao da raiz).
+- `ocr_models.ensure_model`: entrada de catálogo com `sha256` vazio recusa o download **antes**
+  de qualquer requisição (todas as entradas estão vazias hoje; `ensure_model` não tem chamador de
+  produção). Arquivo já presente continua sendo usado.
+- `requirements.txt`: 14 linhas fixadas na versão instalada (`==`). `transformers` e `accelerate`
+  não estão instalados e seguem sem versão. Sem hashes (`--require-hashes`): PLANEJADO.
+- Não corrigido: `pickle.loads` do resultado do processo leitor
+  (`scrapling_reader_resolver.py:2795`), hash fixo dos pesos do LaMa, anti-downgrade do updater.
+
+**LGPD (PARCIAL — código no repositório, servidor NÃO publicado):**
+
+- Cadastro: duas caixas obrigatórias (termos/privacidade e declaração de idade) em
+  `ui/ui_shell.html` (`#authLegalTerms`, `#authLegalAge`); `static/auth_ui.js` envia
+  `accepted_terms_version`, `accepted_privacy_version`, `accepted_at` e `age_declaration` nos
+  metadados do usuário (`supabase_auth.js::signUp` repassa `options.data`). Isso funciona sem
+  migration: o aceite fica em `auth.users.raw_user_meta_data`. O provider Better Auth não envia
+  esses metadados.
+- Migration `20261122120000_lgpd_consent_and_erasure.sql` (**NÃO APLICADA**): tabela
+  `user_consents` com RLS, RPC `record_consent`, gatilho que copia o aceite do cadastro, RPC
+  `erase_user_personal_data` (só `service_role`: limpa `translation_requests.result`, apaga
+  `contact_requests` e o perfil; mantém o razão `yk_*` e o log de auditoria) e RPCs de exportação.
+- Edge Functions `account-delete` e `data-export` (**NÃO PUBLICADAS**): o alvo vem sempre do JWT;
+  `account-delete` exige o e-mail digitado. Configurações → **Privacidade e dados** chama as duas;
+  sem publicação, a UI mostra erro genérico e nada muda.
+- Rascunhos em `docs/legal/` e páginas em `static/legal/` com marcadores `<...>` a preencher pelo
+  controlador (nome, CNPJ/CPF, encarregado, prazos, região do Supabase). **Precisam de revisão
+  jurídica antes de qualquer distribuição.**
+- Lacunas conhecidas: arquivos no Storage não são apagados pela exclusão; `user_consents` é
+  apagada em cascata com a conta; sem rotina de retenção; sem consentimento para anúncios; sem
+  plano de incidente publicado.
 
 Fronteiras implementadas — e o que elas **não** garantem
 ([`docs/SECURITY.md`](../SECURITY.md)).

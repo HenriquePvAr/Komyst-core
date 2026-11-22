@@ -165,6 +165,12 @@ if (new URLSearchParams(window.location.search || '').get(AUTH_MODE_PARAM) === '
   isPasswordRecoveryFlow = true;
 }
 let authApi = null;
+// LGPD: versão dos Termos/Política aceitos no cadastro (metadados do usuário).
+const LEGAL_DOCS_VERSION = '1.0';
+// Usado por komyst_ui.js (Configurações > Privacidade e dados); nunca lança.
+window.__komystCurrentUserEmail = async () => {
+  try { return String((await authApi?.currentUserEmail?.()) || ''); } catch (_) { return ''; }
+};
 let authHeartbeatTimer = 0;
 let authHeartbeatBusy = false;
 let loginAttemptCounter = 0;
@@ -759,6 +765,7 @@ function setMode(next) {
   if (confirm && pw?.closest('.auth-login-field')) pw.closest('.auth-login-field').after(confirm);
   nameField?.toggleAttribute('hidden', mode !== 'signup');
   if (confirm) confirm.querySelector('input')?.toggleAttribute('required', mode === 'signup');
+  $('#authLegalField')?.toggleAttribute('hidden', mode !== 'signup');
   recoveryPassword?.toggleAttribute('hidden', !recoveryPasswordView);
   recoveryPasswordConfirm?.toggleAttribute('hidden', !recoveryPasswordView);
   if (recoveryPasswordInput) recoveryPasswordInput.required = recoveryPasswordView;
@@ -1427,6 +1434,10 @@ async function init() {
     setError(''); setNote('');
     const email = $('#authEmail').value.trim();
     const password = $('#authPassword').value;
+    if (mode === 'signup' && !($('#authLegalTerms')?.checked && $('#authLegalAge')?.checked)) {
+      setError('Para criar a conta, aceite os termos e confirme a idade.');
+      return;
+    }
     if (mode === 'forgot') {
       if (recoveryView === 'password') {
         const nextPassword = $('#authRecoveryPassword')?.value || '';
@@ -1581,7 +1592,13 @@ async function init() {
     authTrace('login_request_started', {source: AUTH_HANDLER_ID});
     try {
       if (mode === 'signup') {
-        const { needsConfirmation } = await withTimeout(authApi.signUp(email, password), AUTH_LOGIN_TIMEOUT_MS);
+        const legalMetadata = {
+          accepted_terms_version: LEGAL_DOCS_VERSION,
+          accepted_privacy_version: LEGAL_DOCS_VERSION,
+          accepted_at: new Date().toISOString(),
+          age_declaration: true,
+        };
+        const { needsConfirmation } = await withTimeout(authApi.signUp(email, password, {data: legalMetadata}), AUTH_LOGIN_TIMEOUT_MS);
         if (needsConfirmation) {
           setNote('Conta criada. Confirme pelo e-mail e depois entre.');
           setMode('login');

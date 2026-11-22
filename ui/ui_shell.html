@@ -1216,6 +1216,26 @@
           <button type="button" class="btn-primary" id="feedbackSubmit">Enviar feedback</button>
         </div>
       </form>
+        <section class="panel settings-section" id="privacyDataSettings" aria-labelledby="privacyDataTitle" hidden>
+          <div class="panel-label" id="privacyDataTitle">Privacidade e dados</div>
+          <p class="settings-help">Consulte os documentos que regem o Komyst, baixe uma cópia dos seus dados ou exclua sua conta.</p>
+          <div class="privacy-links">
+            <a class="privacy-link" href="/static/legal/privacidade.html" target="_blank" rel="noopener">Política de Privacidade</a>
+            <a class="privacy-link" href="/static/legal/termos.html" target="_blank" rel="noopener">Termos de Uso</a>
+          </div>
+          <button type="button" class="btn-ghost" id="privacyExportBtn">Baixar meus dados</button>
+          <button type="button" class="btn-ghost danger" id="privacyDeleteOpenBtn">Excluir minha conta</button>
+          <div class="privacy-delete-panel" id="privacyDeletePanel" hidden>
+            <p class="settings-help">Isso apaga sua conta e seus dados pessoais. Não pode ser desfeito.</p>
+            <label for="privacyDeleteEmail">Digite seu e-mail para confirmar</label>
+            <input type="email" id="privacyDeleteEmail" autocomplete="off" spellcheck="false" placeholder="seu@email.com" />
+            <div class="privacy-delete-actions">
+              <button type="button" class="btn-ghost" id="privacyDeleteCancelBtn">Cancelar</button>
+              <button type="button" class="btn-primary danger" id="privacyDeleteConfirmBtn" disabled>Excluir definitivamente</button>
+            </div>
+          </div>
+          <div class="publication-error" id="privacyError" role="alert" hidden></div>
+        </section>
       </div>
       <section id="settingsThemesPanel" class="themes-panel" role="tabpanel" aria-labelledby="settingsThemesTab" hidden>
         <div class="themes-intro"><div><span class="themes-eyebrow">APARÊNCIA · 外観</span><h2>Seu Komyst, do seu jeito.</h2><p>Escolha a atmosfera que acompanha suas histórias.</p></div><span class="themes-intro-mark" aria-hidden="true">彩</span></div>
@@ -1545,6 +1565,11 @@
           <a class="auth-login-recovery" id="authRecoveryLink" href="#" data-i18n="auth.recovery" hidden>Recuperar acesso</a>
         </div>
 
+        <div class="auth-legal-field" id="authLegalField" hidden>
+          <label class="auth-legal-check"><input type="checkbox" id="authLegalTerms" /> <span>Li e aceito os <a href="/static/legal/termos.html" target="_blank" rel="noopener">Termos de Uso</a> e a <a href="/static/legal/privacidade.html" target="_blank" rel="noopener">Política de Privacidade</a></span></label>
+          <p class="auth-legal-note">O texto das páginas que você traduz é enviado a um serviço de tradução fora do Brasil. Detalhes na Política de Privacidade.</p>
+          <label class="auth-legal-check"><input type="checkbox" id="authLegalAge" /> <span>Declaro ter 18 anos ou mais, ou ter autorização do meu responsável legal.</span></label>
+        </div>
         <div class="auth-error" id="authError" role="alert" aria-live="assertive" tabindex="-1" hidden></div>
         <div class="auth-note" id="authNote" aria-live="polite" hidden></div>
 

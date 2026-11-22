@@ -190,3 +190,15 @@ def test_component_text_mask_is_reused_until_its_inputs_change(monkeypatch):
     changed[30:50, 40:60] = 255
     ob._component_text_mask(changed, group, allowed)
     assert len(calls) == 2
+
+
+def test_cascade_skips_only_strategies_that_repeat_the_primary_gate():
+    boundary = "GLYPH_ART_BOUNDARY_UNCERTAIN"
+    assert ob._strategy_repeats_primary("conservative", boundary)
+    assert ob._strategy_repeats_primary("caption_overlay", boundary)
+    assert not ob._strategy_repeats_primary("source_scoped", boundary)
+    broad = "broad_mask_rejected_on_nonuniform_background"
+    assert ob._strategy_repeats_primary("conservative", broad)
+    assert not ob._strategy_repeats_primary("caption_overlay", broad)  # it rescues these
+    assert not ob._strategy_repeats_primary("conservative", "lettering_contour_ghost")
+    assert not ob._strategy_repeats_primary("conservative", "")

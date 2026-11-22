@@ -2755,6 +2755,22 @@ def _render_on_clean_rescue(before_group, clean_before, clean_after, original_bg
     return rendered, allowed
 
 
+# Strategies that repeat the verdict of ``primary`` for a given failure reason, measured on
+# 28 real runs (1,014 groups with a cascade): the art-boundary detector and the broad-mask
+# test run before any fill and do not depend on what distinguishes these strategies, so they
+# returned the same reason every time (118/118, 179/179, 23/23) and never produced the
+# accepted result. ``source_scoped`` and the learned last resort did, and stay.
+_STRATEGIES_REPEATING_PRIMARY = {
+    "GLYPH_ART_BOUNDARY_UNCERTAIN": frozenset({"conservative", "glyph_overlay", "caption_overlay"}),
+    "broad_mask_rejected_on_nonuniform_background": frozenset({"conservative"}),
+    "no_conservative_text_components": frozenset({"conservative"}),
+}
+
+
+def _strategy_repeats_primary(strategy, primary_reason):
+    return strategy in _STRATEGIES_REPEATING_PRIMARY.get(str(primary_reason or ""), ())
+
+
 def _cleanup_strategies(group):
     strategies = ("primary", "conservative", "glyph_overlay", "caption_overlay", "source_scoped")
     if (getattr(config, "GENERATIVE_CAPTION_REPAIR_ENABLED", False)
@@ -2921,7 +2937,12 @@ def _clean_source_for_clean_artifact(current_bgr, original_bgr, group, *, precom
     last_resort_mask = None
     group.clean_local_attempted = True
     group.spatial_harmonic_gate_rejected = False
+    primary_reason = ""
     for strategy in _cleanup_strategies(group):
+        if _strategy_repeats_primary(strategy, primary_reason):
+            attempts.append({"strategy": strategy, "mask_valid": False,
+                             "reason": primary_reason, "skipped_repeats_primary": True})
+            continue
         if isinstance(precomputed_attempts, dict) and strategy in precomputed_attempts:
             cleaned, cleanup_mask, metrics, saved_spatial_rejected = precomputed_attempts[strategy]
             group.spatial_harmonic_gate_rejected = bool(saved_spatial_rejected)
@@ -2934,6 +2955,8 @@ def _clean_source_for_clean_artifact(current_bgr, original_bgr, group, *, precom
             )
         metrics = dict(metrics or {})
         attempt = {"strategy": strategy, **metrics}
+        if strategy == "primary" and not metrics.get("mask_valid", False):
+            primary_reason = str(metrics.get("reason") or "")
         if (last_resort_mask is None and cleanup_mask is not None and np.any(cleanup_mask)
                 and str(metrics.get("reason") or "") in _LAST_RESORT_ART_REASONS):
             last_resort_mask = cleanup_mask.copy()
@@ -3717,10 +3740,13 @@ def _render_analyzed_image(
                         _review_reason or group.translation_validation_reason or "ok",
                         preserved_original=False,
                     )
+        primary_failure_reason = ""
         for strategy in _cleanup_strategies(group):
             if accepted:
                 break
             if straight_to_lama and strategy != "source_scoped":
+                continue
+            if _strategy_repeats_primary(strategy, primary_failure_reason):
                 continue
             group.spatial_harmonic_gate_rejected = False
             inpaint_started = time.perf_counter()
@@ -3733,6 +3759,8 @@ def _render_analyzed_image(
                 group,
                 **cleanup_kwargs,
             )
+            if strategy == "primary" and not (mask_metrics or {}).get("mask_valid", False):
+                primary_failure_reason = str((mask_metrics or {}).get("reason") or "")
             if primary_raw_cleanup is not None:
                 primary_raw_cleanup[strategy] = (
                     cleaned,
@@ -10637,6 +10665,7 @@ def _recovered_text_is_acceptable(text, confidence):
 _REOCR_ENGINES = ("rapidocr",)
 _CANONICAL_OCR_ENGINE = OCREngine
 _REOCR_ENGINE_CACHE: dict[tuple[str, str], OCREngine] = {}
+_REOCR_ENGINE_CACHE_LOCK = threading.Lock()
 
 
 def _reocr_engines_for(ocr_lang, errors=None):
@@ -10655,10 +10684,15 @@ def _reocr_engines_for(ocr_lang, errors=None):
             engines.append(_REOCR_ENGINE_CACHE[cache_key])
             continue
         try:
-            eng = OCREngine(ocr_lang, engine=name, fallback_engine=name)
-            eng._skip_suspicion_retry = True
-            if use_cache:
-                _REOCR_ENGINE_CACHE[cache_key] = eng
+            # One engine per (language, recogniser): two page workers missing the cache
+            # together each built their own sessions (seconds of GPU compile, twice the VRAM).
+            with _REOCR_ENGINE_CACHE_LOCK:
+                eng = _REOCR_ENGINE_CACHE.get(cache_key) if use_cache else None
+                if eng is None:
+                    eng = OCREngine(ocr_lang, engine=name, fallback_engine=name)
+                    eng._skip_suspicion_retry = True
+                    if use_cache:
+                        _REOCR_ENGINE_CACHE[cache_key] = eng
             engines.append(eng)
         except Exception as exc:  # noqa: BLE001 - a missing recogniser is not fatal.
             # Not fatal, but never silent: the report must say why no re-read ran.
@@ -15967,7 +16001,19 @@ def _infer_residual_ocr_lang(group) -> str:
     return "en"
 
 
-_REOCR_CROP_CACHE: dict = {}
+def prewarm_reocr_engines(ocr_lang) -> None:
+    """Build and run once the re-read recognisers of ``ocr_lang`` (background warm-up).
+
+    The first cleanup verification otherwise pays the session build in the middle of a page."""
+    blank = np.full((64, 256, 3), 255, np.uint8)
+    for engine in _reocr_engines_for(ocr_lang):
+        try:
+            engine.detect_lines(blank)
+        except Exception:  # noqa: BLE001 - warm-up only; the real read reports failures
+            pass
+
+
+_REOCR_CROP_CACHE_LOCK = threading.Lock()
 
 
 def _reocr_crop_candidates_cached(engines, crop, errors=None):
@@ -15977,17 +16023,33 @@ def _reocr_crop_candidates_cached(engines, crop, errors=None):
     the OCR answer for identical pixels is the same, so it is reused (bounded cache)."""
     import hashlib
 
-    key = (tuple(id(engine) for engine in engines), crop.shape,
+    # The cache lives on the first engine object, so it dies with it: an ``id()`` reused by
+    # a later engine can never return another engine's reading.
+    if not engines:
+        return list(_reocr_crop_candidates(engines, crop, errors=errors))
+    owner = engines[0]
+    with _REOCR_CROP_CACHE_LOCK:
+        cache = getattr(owner, "_reocr_crop_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                owner._reocr_crop_cache = cache
+            except AttributeError:  # an engine that takes no attributes: no cache
+                cache = None
+    key = (tuple(id(engine) for engine in engines[1:]), crop.shape,
            hashlib.blake2b(np.ascontiguousarray(crop).tobytes(), digest_size=12).hexdigest())
-    hit = _REOCR_CROP_CACHE.get(key)
-    if hit is not None:
-        return hit
+    if cache is not None:
+        with _REOCR_CROP_CACHE_LOCK:
+            hit = cache.get(key)
+        if hit is not None:
+            return hit
     result = list(_reocr_crop_candidates(engines, crop, errors=errors))
-    if errors:
+    if errors or cache is None:
         return result  # a failed read is not remembered
-    if len(_REOCR_CROP_CACHE) > 256:
-        _REOCR_CROP_CACHE.clear()
-    _REOCR_CROP_CACHE[key] = result
+    with _REOCR_CROP_CACHE_LOCK:
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = result
     return result
 
 
@@ -25414,6 +25476,14 @@ def select_font_role_with_glyph_style(base_role, text_role, glyph_style):
         and role == "balloon_dialogue"
     ):
         return "bold_dialogue", "glyph_style_bold"
+    if (
+        family == "sans"
+        and str(style.get("weight") or "") in {"thin", "light", "regular"}
+        and role == "narration_box"
+    ):
+        # The narration chain is all bold faces; source lettering measured light keeps
+        # the caption role's regular faces (the mirror of the bold rule above).
+        return "story_caption", "glyph_style_light_narration"
     if slant == "normal" and role == "system_text":
         # The system chain is all italic faces; upright source lettering keeps
         # the system colours but takes the upright caption faces.
