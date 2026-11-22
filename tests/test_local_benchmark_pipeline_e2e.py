@@ -209,7 +209,7 @@ class LocalBenchmarkPipelineE2ETests(unittest.TestCase):
         }
 
     @staticmethod
-    def _fake_analyse(_original, raw_lines, page_index=None):
+    def _fake_analyse(_original, raw_lines, page_index=None, **_kwargs):
         if len(raw_lines) != 1:
             raise AssertionError("synthetic OCR result was not handed to grouping")
         line = raw_lines[0]

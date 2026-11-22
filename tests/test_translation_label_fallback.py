@@ -1,7 +1,4 @@
-"""When rebuilding the art under a translated region is unsafe, the translation is
-placed without touching that art: a sound keeps its lettering with the Portuguese
-beside it, dialogue over art goes in an opaque caption box grown to fit.
-"""
+"""Exercise fallback text placement on open art, balloons and narration boxes."""
 import test_support._test_bootstrap as _test_bootstrap  # noqa: F401
 
 import unittest
@@ -47,12 +44,31 @@ class TranslationLabelTests(unittest.TestCase):
 
     def test_dialogue_goes_in_a_box_that_covers_the_source_and_fits(self):
         group = _group("SO COLD...", "ESTÁ TÃO FRIO AQUI EM CIMA...", (180, 300, 90, 40), "speech")
+        group.background_type = "narration_box"
         page, _allowed, box, mode = ob._render_translation_label(self.page.copy(), self.page, group, None)
         self.assertEqual(mode, "caption_box")
         lx, ly, lw, lh = box
         x, y, w, h = group.box
         self.assertTrue(lx <= x and ly <= y and lx + lw >= x + w and ly + lh >= y + h)
         self.assertTrue(group.rendered_lines)
+
+    def test_art_label_leaves_source_intact(self):
+        group = _group("THIS WAY", "POR AQUI", (180, 300, 90, 40), "speech")
+        page, _, box, mode = ob._render_translation_label(self.page.copy(), self.page, group, None)
+        self.assertEqual(mode, "art_outlined_label")
+        self.assertFalse(ob._boxes_overlap(group.box, box))
+        np.testing.assert_array_equal(page[300:340, 180:270], self.page[300:340, 180:270])
+
+    def test_balloon_fallback_contains_text_without_repainting_paper(self):
+        group = _group("HELLO", "OLÁ, COMO VAI?", (170, 260, 130, 55), "speech")
+        interior = np.zeros(self.page.shape[:2], bool)
+        interior[258:317, 168:302] = True
+        group.light_enclosure_interior = interior
+        page, _, _, mode = ob._render_translation_label(self.page.copy(), self.page, group, None)
+        self.assertEqual(mode, "balloon_text_fallback")
+        changed = np.any(page != self.page, axis=2)
+        self.assertFalse(np.any(changed & ~interior))
+        self.assertLess(changed.sum(), interior.sum() * 0.75)
 
     def test_rejected_translation_is_not_eligible_but_a_fit_failure_is(self):
         group = _group("SO COLD...", "FRIO", (10, 10, 50, 20), "speech")
@@ -66,6 +82,7 @@ class TranslationLabelTests(unittest.TestCase):
 
     def test_narrow_box_widens_instead_of_breaking_words(self):
         group = _group("THERE'S NO NEED, REALLY!", "NÃO HÁ NECESSIDADE, DE VERDADE!", (220, 300, 40, 70), "speech")
+        group.light_enclosure_interior = np.ones(self.page.shape[:2], bool)
         ob._render_translation_label(self.page.copy(), self.page, group, None)
         self.assertIn("NECESSIDADE,", " ".join(group.rendered_lines).split())
 

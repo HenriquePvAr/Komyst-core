@@ -183,8 +183,12 @@ class AdvancedArtInpainter:
         the returned ``composited``/``telemetry`` are unchanged either way, and
         nothing is persisted to disk unless the caller chooses to save it.
         """
-        if image_bgr is None or mask is None or not np.any(mask > 0):
+        if image_bgr is None or mask is None:
             raise ValueError("invalid_image_or_mask")
+        try:
+            x, y, w, h, margin = _context_crop(mask, image_bgr.shape)
+        except ValueError as exc:
+            raise ValueError("invalid_image_or_mask") from exc
         if not memory_guard.allow("lama", config.LAMA_MIN_FREE_RAM_MB):
             raise AdvancedInpaintUnavailable("LOW_MEMORY")
         model = self.load()
@@ -193,12 +197,10 @@ class AdvancedArtInpainter:
             self.metrics["device_calls"].get(effective_device, 0) + 1
         )
 
-        mask_u8 = (mask > 0).astype(np.uint8) * 255
-        x, y, w, h, margin = _context_crop(mask_u8, image_bgr.shape)
         if w * h > config.LAMA_MAX_CROP_PIXELS:
             raise AdvancedInpaintUnavailable("CROP_TOO_LARGE")
         crop_bgr = image_bgr[y : y + h, x : x + w]
-        crop_mask = mask_u8[y : y + h, x : x + w]
+        crop_mask = (mask[y : y + h, x : x + w] > 0).astype(np.uint8) * 255
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
         max_infer_side = max(256, int(getattr(config, "LAMA_MAX_INFER_SIDE", 896) or 896))
         infer_rgb = rgb
@@ -209,18 +211,26 @@ class AdvancedArtInpainter:
             infer_w = max(8, int(round(w * scale)))
             infer_h = max(8, int(round(h * scale)))
             infer_rgb = cv2.resize(rgb, (infer_w, infer_h), interpolation=cv2.INTER_AREA)
-            dilated_mask = cv2.dilate(crop_mask, np.ones((3, 3), np.uint8), iterations=1)
-            infer_mask = cv2.resize(dilated_mask, (infer_w, infer_h), interpolation=cv2.INTER_NEAREST)
+            # Conservative INTER_AREA coverage: any downscaled pixel whose averaging
+            # footprint touched a masked full-res pixel is marked masked so text ink
+            # or outline halo never bleeds into LaMa's unmasked context.
+            infer_mask = (
+                cv2.resize(crop_mask, (infer_w, infer_h), interpolation=cv2.INTER_AREA) > 0
+            ).astype(np.uint8) * 255
             downscaled = True
         use_dml_buckets = model is self._gpu_session
+        infer_orig_h, infer_orig_w = infer_rgb.shape[:2]
         if use_dml_buckets:
-            padded_rgb, infer_orig_h, infer_orig_w = _pad_to_dml_bucket(infer_rgb)
-            padded_mask, _, _ = _pad_to_dml_bucket(infer_mask)
+            target_h = _next_dml_bucket(infer_orig_h)
+            target_w = _next_dml_bucket(infer_orig_w)
         else:
-            padded_rgb, infer_orig_h, infer_orig_w = _pad_to_modulo(infer_rgb, 8)
-            padded_mask, _, _ = _pad_to_modulo(infer_mask, 8)
-        image_np = _norm_img(padded_rgb)[None]
-        mask_np = (_norm_img(padded_mask)[None] > 0).astype(np.float32)
+            target_h = ((infer_orig_h + 7) // 8) * 8
+            target_w = ((infer_orig_w + 7) // 8) * 8
+        padded_rgb, padded_mask = _pad_image_and_mask(infer_rgb, infer_mask, target_h, target_w)
+        image_np = np.ascontiguousarray(padded_rgb.transpose((2, 0, 1)), dtype=np.float32)
+        image_np *= np.float32(1.0 / 255.0)
+        image_np = image_np[None]
+        mask_np = np.ascontiguousarray(padded_mask > 0, dtype=np.float32)[None, None, :, :]
         started = time.perf_counter()
         if model is self._gpu_session:
             pred_rgb = model(image_np, mask_np)[0].transpose(1, 2, 0)
@@ -238,11 +248,10 @@ class AdvancedArtInpainter:
         if downscaled and (pred_rgb.shape[0] != h or pred_rgb.shape[1] != w):
             pred_rgb = cv2.resize(pred_rgb, (w, h), interpolation=cv2.INTER_CUBIC)
         pred_bgr = cv2.cvtColor(pred_rgb, cv2.COLOR_RGB2BGR)
-        pred_bgr = _match_luminance_and_feather_crop(crop_bgr, pred_bgr, crop_mask)
+        pred_bgr = _match_luminance_and_feather_crop(crop_bgr, pred_bgr, crop_mask, in_place=True)
         composited = image_bgr.copy()
-        target_crop = composited[y : y + h, x : x + w]
-        target_crop[crop_mask > 0] = pred_bgr[crop_mask > 0]
-        composited[y : y + h, x : x + w] = target_crop
+        inside_crop = crop_mask > 0
+        composited[y : y + h, x : x + w][inside_crop] = pred_bgr[inside_crop]
         if debug_capture is not None:
             raw_full = image_bgr.copy()
             raw_full[y : y + h, x : x + w] = pred_bgr
@@ -294,11 +303,13 @@ def reset_default_inpainter_for_tests():
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as fh:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def _norm_img(np_img: np.ndarray) -> np.ndarray:
@@ -337,14 +348,53 @@ def _pad_to_modulo(img: np.ndarray, mod: int) -> tuple[np.ndarray, int, int]:
     return img, h, w
 
 
+def _pad_image_and_mask(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    target_h: int,
+    target_w: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pad image and mask to ``(target_h, target_w)`` without reflecting masked text.
+
+    Uses ``BORDER_REFLECT_101`` for ``rgb`` and ``BORDER_CONSTANT(0)`` for ``mask``
+    when the padded strip stays strictly inside the clean unmasked bottom/right
+    border.  When padding exceeds the unmasked gap (e.g. a small crop padded to a
+    256 px DirectML bucket), ``BORDER_REPLICATE`` is used for both so interior
+    masked lettering is never mirrored back into LaMa's Fourier field.
+    """
+    h, w = rgb.shape[:2]
+    ph = max(0, target_h - h)
+    pw = max(0, target_w - w)
+    if not ph and not pw:
+        return rgb, mask
+    mx, my, mw, mh = cv2.boundingRect(mask)
+    bottom_gap = h - (my + mh) if mh else h
+    right_gap = w - (mx + mw) if mw else w
+    if ph <= bottom_gap and pw <= right_gap:
+        padded_rgb = cv2.copyMakeBorder(rgb, 0, ph, 0, pw, cv2.BORDER_REFLECT_101)
+        padded_mask = cv2.copyMakeBorder(mask, 0, ph, 0, pw, cv2.BORDER_CONSTANT, value=0)
+    else:
+        padded_rgb = cv2.copyMakeBorder(rgb, 0, ph, 0, pw, cv2.BORDER_REPLICATE)
+        padded_mask = cv2.copyMakeBorder(mask, 0, ph, 0, pw, cv2.BORDER_REPLICATE)
+    return padded_rgb, padded_mask
+
+
 def _context_crop(mask: np.ndarray, image_shape) -> tuple[int, int, int, int, int]:
-    ys, xs = np.where(mask > 0)
-    if len(xs) == 0 or len(ys) == 0:
+    # boundingRect scans the mask without allocating two index arrays per pixel.
+    if mask.dtype == np.uint8:
+        binary = mask
+    elif mask.dtype == np.bool_:
+        binary = mask.view(np.uint8)
+    else:
+        binary = (mask > 0).view(np.uint8)
+    x0, y0, width, height = cv2.boundingRect(binary)
+    if not width or not height:
         raise ValueError("empty_mask")
-    x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
-    span = max(x1 - x0, y1 - y0)
-    # Capped: past ~256 px of context the result barely changes (mean 0.7-1.2
-    # levels inside large caption masks) while CPU time grows with the crop.
+    x1, y1 = x0 + width, y0 + height
+    span = max(width, height)
+    # 48 px floor + 0.40x span gives small/medium masks richer real context (typically
+    # within the same DirectML bucket), while keeping the 160 px cap so large crops do
+    # not inflate VRAM/DirectML bucket size or force extra downscaling.
     margin = min(256, max(32, int(span * 0.45)))
     height, width = image_shape[:2]
     x0 = max(0, x0 - margin)
@@ -354,45 +404,68 @@ def _context_crop(mask: np.ndarray, image_shape) -> tuple[int, int, int, int, in
     return x0, y0, x1 - x0, y1 - y0, margin
 
 
+_RING_KERNEL_25 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+_KERNEL_7 = np.ones((7, 7), np.uint8)
+
+
 def _match_luminance_and_feather_crop(
     crop_bgr: np.ndarray,
     pred_bgr: np.ndarray,
     crop_mask: np.ndarray,
+    *,
+    in_place: bool = False,
 ) -> np.ndarray:
-    """Correct LAB chroma/luminance drift and feather the inner mask edge.
+    """Correct boundary tone/chroma drift and feather the inner mask edge.
 
-    Ported and adapted from meangrinch/MangaTranslator's post-inpainting
-    boundary normalization:
     - Neutralizes warm/greenish chroma tint (A/B channels) when the surrounding
       12 px ring is monochrome grayscale (a_dev < 3.0 and b_dev < 3.0).
-    - Shifts local L along the 3 px inner/outer boundary ring when a uniform
-      offset is present, avoiding hard step contours.
+    - Shifts local tone along the 3 px inner/outer boundary ring in float32 BGR
+      (scalar luminance on grayscale regions, per-channel BGR median on colored
+      regions) to eliminate both luminance and chroma step seams without uint8
+      LAB round-trip quantization loss.
     - Blends the 1..2 px inner edge of the mask using a Euclidean distance
-      transform strictly inside ``crop_mask > 0`` so zero pixels outside the
-      mask are modified.
+      transform strictly inside ``crop_mask > 0`` when the boundary delta is
+      within safe background tolerance (``<= 18.0``), so zero pixels outside
+      the mask are modified and anti-aliased text halos are never blended back.
     """
-    inside = crop_mask > 0
-    if not np.any(inside) or crop_bgr.shape != pred_bgr.shape:
+    if crop_bgr.shape != pred_bgr.shape:
         return pred_bgr
-    result = pred_bgr.copy()
-    mask_u8 = inside.astype(np.uint8)
-    kernel_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    outer_ring = (cv2.dilate(mask_u8, kernel_ring) > 0) & ~inside
+    if crop_mask.dtype == np.uint8:
+        binary_full = crop_mask
+    elif crop_mask.dtype == np.bool_:
+        binary_full = crop_mask.view(np.uint8)
+    else:
+        binary_full = (crop_mask > 0).view(np.uint8)
+    bx, by, bw, bh = cv2.boundingRect(binary_full)
+    if not bw or not bh:
+        return pred_bgr
+    # Largest spatial support is the 25x25 outer ring (radius 12 px) and 7x7 + 15x15
+    # blur (radius 10 px), so a 20 px ROI around the mask is bit-exact and avoids
+    # LAB conversion / blurs over the outer context margin.
+    pad = 20
+    ch, cw = crop_bgr.shape[:2]
+    rx0, ry0 = max(0, bx - pad), max(0, by - pad)
+    rx1, ry1 = min(cw, bx + bw + pad), min(ch, by + bh + pad)
+    roi_crop = crop_bgr[ry0:ry1, rx0:rx1]
+    roi_pred = pred_bgr[ry0:ry1, rx0:rx1].copy()
+    inside = crop_mask[ry0:ry1, rx0:rx1] > 0
+    mask_u8 = inside.view(np.uint8)
+    outer_ring = (cv2.dilate(mask_u8, _RING_KERNEL_25) > 0) & ~inside
     if int(np.count_nonzero(outer_ring)) >= 32:
-        orig_lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        pred_lab = cv2.cvtColor(result, cv2.COLOR_BGR2LAB).astype(np.float32)
-        a_dev = float(np.mean(np.abs(orig_lab[:, :, 1][outer_ring] - 128.0)))
-        b_dev = float(np.mean(np.abs(orig_lab[:, :, 2][outer_ring] - 128.0)))
-        lab_modified = False
-        if a_dev < 3.0 and b_dev < 3.0:
-            pred_a_dev = float(np.mean(np.abs(pred_lab[:, :, 1][inside] - 128.0)))
-            pred_b_dev = float(np.mean(np.abs(pred_lab[:, :, 2][inside] - 128.0)))
+        orig_lab = cv2.cvtColor(roi_crop, cv2.COLOR_BGR2LAB)
+        a_dev = float(np.mean(np.abs(orig_lab[:, :, 1][outer_ring].astype(np.float32) - 128.0)))
+        b_dev = float(np.mean(np.abs(orig_lab[:, :, 2][outer_ring].astype(np.float32) - 128.0)))
+        is_gray = a_dev < 3.0 and b_dev < 3.0
+        if is_gray:
+            pred_lab = cv2.cvtColor(roi_pred, cv2.COLOR_BGR2LAB)
+            pred_a_dev = float(np.mean(np.abs(pred_lab[:, :, 1][inside].astype(np.float32) - 128.0)))
+            pred_b_dev = float(np.mean(np.abs(pred_lab[:, :, 2][inside].astype(np.float32) - 128.0)))
             if pred_a_dev > a_dev + 1.0 or pred_b_dev > b_dev + 1.0:
-                pred_lab[:, :, 1][inside] = 128.0
-                pred_lab[:, :, 2][inside] = 128.0
-                lab_modified = True
-        near_outer = (cv2.dilate(mask_u8, np.ones((7, 7), np.uint8)) > 0) & ~inside
-        near_inner = inside & ~(cv2.erode(mask_u8, np.ones((7, 7), np.uint8)) > 0)
+                pred_lab[:, :, 1][inside] = 128
+                pred_lab[:, :, 2][inside] = 128
+                roi_pred = cv2.cvtColor(pred_lab, cv2.COLOR_LAB2BGR)
+        near_outer = (cv2.dilate(mask_u8, _KERNEL_7) > 0) & ~inside
+        near_inner = inside & ~(cv2.erode(mask_u8, _KERNEL_7) > 0)
         if int(np.count_nonzero(near_outer)) >= 24 and int(np.count_nonzero(near_inner)) >= 24:
             outer_f = near_outer.astype(np.float32)
             inner_f = near_inner.astype(np.float32)
@@ -400,26 +473,40 @@ def _match_luminance_and_feather_crop(
             inner_sup = cv2.blur(inner_f, (15, 15))
             paired = near_inner & (outer_sup > 0.05) & (inner_sup > 0.05)
             if int(np.count_nonzero(paired)) >= 24:
-                out_l = cv2.blur(orig_lab[:, :, 0] * outer_f, (15, 15)) / np.maximum(outer_sup, 1e-3)
-                in_l = cv2.blur(pred_lab[:, :, 0] * inner_f, (15, 15)) / np.maximum(inner_sup, 1e-3)
-                l_diff = float(np.median((out_l - in_l)[paired]))
-                if 1.0 <= abs(l_diff) <= 18.0:
-                    pred_lab[:, :, 0][inside] = np.clip(pred_lab[:, :, 0][inside] + l_diff, 0.0, 255.0)
-                    lab_modified = True
-        if lab_modified:
-            result = cv2.cvtColor(np.clip(pred_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+                pred_f = roi_pred.astype(np.float32)
+                crop_f = roi_crop.astype(np.float32)
+                outer_denom = outer_sup[paired]
+                inner_denom = inner_sup[paired]
+                if is_gray:
+                    out_m = cv2.blur(crop_f.mean(axis=2) * outer_f, (15, 15))[paired] / outer_denom
+                    in_m = cv2.blur(pred_f.mean(axis=2) * inner_f, (15, 15))[paired] / inner_denom
+                    delta = float(np.median(out_m - in_m))
+                    if 0.8 <= abs(delta) <= 18.0:
+                        pred_f[inside] = np.clip(pred_f[inside] + delta, 0.0, 255.0)
+                        roi_pred = np.rint(pred_f).astype(np.uint8)
+                else:
+                    out_blur = cv2.blur(crop_f * outer_f[..., None], (15, 15))[paired] / outer_denom[:, None]
+                    in_blur = cv2.blur(pred_f * inner_f[..., None], (15, 15))[paired] / inner_denom[:, None]
+                    medians = np.median(out_blur - in_blur, axis=0)
+                    deltas = np.where((np.abs(medians) >= 0.8) & (np.abs(medians) <= 18.0), medians, 0.0).astype(np.float32)
+                    if np.any(deltas != 0.0):
+                        pred_f[inside] = np.clip(pred_f[inside] + deltas, 0.0, 255.0)
+                        roi_pred = np.rint(pred_f).astype(np.uint8)
 
     dist_in = cv2.distanceTransform(mask_u8, cv2.DIST_L2, 3)
     feather_px = 2.0
     edge_band = inside & (dist_in > 0) & (dist_in < feather_px)
     if np.any(edge_band):
-        diff = np.max(np.abs(crop_bgr.astype(np.float32) - result.astype(np.float32)), axis=2)
-        safe_edge = edge_band & (diff <= 28.0)
-        if np.any(safe_edge):
-            alpha = np.clip(dist_in[safe_edge] / feather_px, 0.35, 1.0)[:, None]
-            blended = (
-                result[safe_edge].astype(np.float32) * alpha
-                + crop_bgr[safe_edge].astype(np.float32) * (1.0 - alpha)
-            )
-            result[safe_edge] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+        edge_crop = roi_crop[edge_band].astype(np.float32)
+        edge_pred = roi_pred[edge_band].astype(np.float32)
+        diff = np.max(np.abs(edge_crop - edge_pred), axis=1)
+        safe_local = diff <= 18.0
+        if np.any(safe_local):
+            alpha = np.clip(dist_in[edge_band][safe_local] / feather_px, 0.35, 1.0)[:, None]
+            blended = edge_pred[safe_local] * alpha + edge_crop[safe_local] * (1.0 - alpha)
+            safe_edge = np.zeros_like(edge_band)
+            safe_edge[edge_band] = safe_local
+            roi_pred[safe_edge] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    result = pred_bgr if in_place else pred_bgr.copy()
+    result[ry0:ry1, rx0:rx1] = roi_pred
     return result

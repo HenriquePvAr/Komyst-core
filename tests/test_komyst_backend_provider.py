@@ -538,3 +538,27 @@ def test_translate_many_sends_the_jobs_source_language(tmp_path: Path, monkeypat
     assert seen and set(seen) == {"KO"}
     with pytest.raises(BackendTranslationError):
         provider.set_source_language("korean")
+
+
+def test_held_reservation_replays_persisted_results_without_reserve(tmp_path: Path, monkeypatch):
+    import komyst.runtime.yk_reservation as yk_reservation
+
+    job_id = "job-held-replay"
+    output = tmp_path / "job-output"
+    monkeypatch.setenv("KOMYST_JOB_ID", job_id)
+    monkeypatch.setenv("KOMYST_JOB_OUTPUT_DIR", str(output))
+    monkeypatch.setenv("KOMYST_REQUEST_ID", f"translation:{job_id}")
+    AuthEnvelopeStore(tmp_path).seal(job_id, tok())
+    backend = MockBackendClient()
+
+    first = KomystBackendTranslationProvider(runtime_root=tmp_path, backend=backend)
+    expected = first.translate_many(["primeira linha", "segunda linha"])
+    assert yk_reservation.read_reservation(output)["state"] == "held"
+    reserves_after_first = backend.reserve_count
+    calls_after_first = backend.provider_execution_count
+
+    restarted = KomystBackendTranslationProvider(runtime_root=tmp_path, backend=backend)
+    assert restarted.translate_many(["primeira linha", "segunda linha"]) == expected
+    assert backend.reserve_count == reserves_after_first
+    assert backend.provider_execution_count == calls_after_first
+    assert restarted.stats["cache_hits"] == 2

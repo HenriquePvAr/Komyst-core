@@ -31,7 +31,7 @@ def test_parallel_preflight_keeps_page_owned_ocr_evidence(monkeypatch):
             observed.append((page_index, proof["status"], set(provenance.active().pages)))
             provenance.record_render_input(groups[0], lines=raw)
         return image.copy(), {}
-    monkeypatch.setattr(pipeline,"_pipeline_page_workers",lambda:2)
+    monkeypatch.setattr(pipeline,"_pipeline_page_workers",lambda **_k:2)
     monkeypatch.setattr(pipeline,"render_analyzed_image",render)
     try:
         assert pipeline._resolve_layout_overflow_before_settlement(states,None,[]) == 0

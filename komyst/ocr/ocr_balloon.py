@@ -43,6 +43,7 @@ from komyst.ocr.ocr_engine import (
     COMMON_ENGLISH_WORDS as OCR_REPAIR_ENGLISH_WORDS,
     OCREngine,
     OCRLine,
+    _normalize_russian_ocr_homoglyphs,
     assess_ocr_repair,
     clean_ocr_text,
     hyphenated_name_tokens,
@@ -619,6 +620,7 @@ class TextGroup:
     clean_remote_attempted: bool = False
     clean_remote_result: str = ""
     clean_remote_text_observations: list = field(default_factory=list)
+    rotation_deg: float = 0.0
 
     @property
     def confidence(self):
@@ -1989,6 +1991,8 @@ def _ocr_unintelligible_source_text(text):
     dialogue the translator failed to translate, and reporting them as such buries
     the read defect under a translation metric.
     """
+    if _NON_LATIN_SCRIPT_CHARS_RE.search(str(text or "")):
+        return False
     tokens = _source_entity_tokens(text)
     if len(tokens) != 1 or len(tokens[0]) < MIN_STANDALONE_NAME_LENGTH:
         return False
@@ -2608,16 +2612,50 @@ def _last_resort_allowed(group):
 
 
 def _line_box_mask(group, base_mask):
-    """The group's line boxes, padded for the outline (0.25 line height), plus ``base_mask``."""
+    """The group's line polygons, padded for the outline (0.25 true height), plus ``base_mask``."""
     lines = _cleanup_lines_for_group(group)
     if not lines or base_mask is None:
         return None
     mask = (np.asarray(base_mask) > 0).astype(np.uint8) * 255
     height, width = mask.shape
+    neighbor_polys = getattr(group, "neighbor_group_polys", None) or ()
+    owned_poly_mask = np.zeros((height, width), dtype=bool) if neighbor_polys else None
     for line in lines:
+        h_true = _line_true_height(line)
+        pad = max(3, int(round(0.25 * h_true)))
+        poly = _line_poly_points(line)
+        if poly is not None and len(poly) >= 3 and np.all(np.isfinite(poly)):
+            pts = np.round(poly).astype(np.int32)
+            rx1 = max(0, int(np.min(pts[:, 0])) - pad - 2)
+            ry1 = max(0, int(np.min(pts[:, 1])) - pad - 2)
+            rx2 = min(width, int(np.max(pts[:, 0])) + pad + 3)
+            ry2 = min(height, int(np.max(pts[:, 1])) + pad + 3)
+            if rx2 > rx1 and ry2 > ry1:
+                local = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+                cv2.fillPoly(local, [pts - np.array([rx1, ry1], dtype=np.int32)], 255)
+                if np.any(local):
+                    if owned_poly_mask is not None:
+                        owned_poly_mask[ry1:ry2, rx1:rx2] |= (local > 0)
+                    kernel = cv2.getStructuringElement(
+                        cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1)
+                    )
+                    dilated = cv2.dilate(local, kernel, iterations=1)
+                    mask[ry1:ry2, rx1:rx2] = np.maximum(mask[ry1:ry2, rx1:rx2], dilated)
+                    continue
         x, y, w, h = (int(v) for v in line.box)
-        pad = max(3, int(round(0.25 * h)))
         mask[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)] = 255
+        if owned_poly_mask is not None:
+            owned_poly_mask[max(0, y):min(height, y + h), max(0, x):min(width, x + w)] = True
+    if owned_poly_mask is not None and neighbor_polys:
+        nb_mask = np.zeros((height, width), dtype=np.uint8)
+        for nb_poly in neighbor_polys:
+            pts_f = np.asarray(nb_poly, dtype=np.float32).reshape(-1, 2)
+            if pts_f.shape[0] >= 3 and np.all(np.isfinite(pts_f)):
+                pts_i = np.round(pts_f).astype(np.int32)
+                hull_or_poly = cv2.convexHull(pts_i) if pts_i.shape[0] > 4 else pts_i
+                cv2.fillPoly(nb_mask, [hull_or_poly], 255)
+        if np.any(nb_mask):
+            mask[(nb_mask > 0) & (~owned_poly_mask)] = 0
     enclosure = getattr(group, "light_enclosure_interior", None)
     if isinstance(enclosure, np.ndarray) and enclosure.shape == mask.shape and np.any(enclosure):
         base_bool = np.asarray(base_mask) > 0
@@ -2653,9 +2691,15 @@ def _learned_last_resort_clean(current_bgr, original_bgr, group, cleanup_mask):
     status = _source_removal_status(group, removal)
     legibility = _legible_source_residual(cleaned, group)
     attempt["residual_ocr_check"] = legibility
-    # Verified by pixels or not, a source word the OCR still reads keeps the refusal.
-    if legibility.get("status") == "legible" or (
-            status != SOURCE_REMOVAL_VERIFIED and legibility.get("status") != "not_legible"):
+    coverage = float(removal.get("source_text_coverage", 0.0) or 0.0)
+    # Verified by pixels or not, a source word the OCR still reads keeps the refusal;
+    # similarly, a low measured pixel coverage (< 0.72) must not accept a partial mask
+    # just because residual OCR could not read faint leftover glyphs.
+    if (
+        legibility.get("status") == "legible"
+        or (status != SOURCE_REMOVAL_VERIFIED and legibility.get("status") != "not_legible")
+        or (bool(removal.get("measured")) and status != SOURCE_REMOVAL_VERIFIED and coverage < 0.72)
+    ):
         attempt["reason"] = "learned_last_resort_source_still_present"
         return {"cleaned": None, "attempt": attempt}
     # The same reconstruction gates every other strategy passes: a result that
@@ -3388,6 +3432,11 @@ def _render_analyzed_image(
     for group in groups:
         group.neighbor_text_boxes = [tuple(int(v) for v in other.box) for other in groups
                                      if other is not group and not getattr(other, "ignored", False)]
+        group.neighbor_group_polys = [
+            pts for other in groups
+            if other is not group and not getattr(other, "ignored", False)
+            for pts in (_group_poly_points(other),) if pts is not None
+        ]
     for group in valid_groups:
         group._review_before_render = bool(getattr(group, "manual_review_required", False))
         # Boundary immediately before inpainting/redraw consume the group: this is
@@ -3543,7 +3592,134 @@ def _render_analyzed_image(
             and np.array_equal(inpainted[_cy0:_cy1, _cx0:_cx1], before_group[_cy0:_cy1, _cx0:_cx1])
         )
         primary_raw_cleanup = {} if _same_clean_canvas else None
+        cache_hit_accepted = False
+        _cached_clean_roi = None
+        _cache_key = (
+            tuple(int(v) for v in group.box),
+            str(group.text or ""),
+            str(group.classification or ""),
+        )
+        _cached_clean = getattr(group, "_cached_accepted_clean", None)
+        if (
+            typeset
+            and isinstance(_cached_clean, dict)
+            and _cached_clean.get("key") == _cache_key
+            and _cached_clean.get("shape") == original.shape[:2]
+        ):
+            _cy0, _cy1, _cx0, _cx1 = _cached_clean["roi"]
+            _ctx_y0, _ctx_y1 = max(0, _cy0 - 16), min(original.shape[0], _cy1 + 16)
+            _ctx_x0, _ctx_x1 = max(0, _cx0 - 16), min(original.shape[1], _cx1 + 16)
+            if (
+                _cy1 > _cy0
+                and _cx1 > _cx0
+                and np.array_equal(
+                    before_group[_ctx_y0:_ctx_y1, _ctx_x0:_ctx_x1],
+                    original[_ctx_y0:_ctx_y1, _ctx_x0:_ctx_x1],
+                )
+                and np.array_equal(
+                    inpainted[_ctx_y0:_ctx_y1, _ctx_x0:_ctx_x1],
+                    original[_ctx_y0:_ctx_y1, _ctx_x0:_ctx_x1],
+                )
+            ):
+                _c_mask = np.zeros(original.shape[:2], dtype=np.uint8)
+                _c_mask[_cy0:_cy1, _cx0:_cx1][_cached_clean["cleanup_mask_roi"]] = 255
+                if _cached_clean.get("auth_ext_roi") is not None:
+                    _auth = np.zeros(original.shape[:2], dtype=bool)
+                    _auth[_cy0:_cy1, _cx0:_cx1] = _cached_clean["auth_ext_roi"]
+                    group.authorized_fill_extension = _auth
+                _c_cleaned = before_group.copy()
+                _chg = _cached_clean["changed_mask_roi"]
+                _c_cleaned[_cy0:_cy1, _cx0:_cx1][_chg] = _cached_clean["cleaned_roi"][_chg]
+                group.background_type = _cached_clean["background_type"]
+                group.background_metrics = (
+                    dict(_cached_clean["background_metrics"])
+                    if isinstance(_cached_clean["background_metrics"], dict)
+                    else _cached_clean["background_metrics"]
+                )
+                group.spatial_harmonic_gate_rejected = bool(
+                    _cached_clean["spatial_harmonic_gate_rejected"]
+                )
+                _c_metrics = dict(_cached_clean["mask_metrics"])
+                group.mask_metrics = _c_metrics
+                _c_strategy = _cached_clean["strategy"]
+                redraw_started = time.perf_counter()
+                _c_rendered = _draw_group_translation(
+                    _c_cleaned,
+                    group,
+                    font_path,
+                    strategy=("primary" if _c_strategy == "lama_large" else _c_strategy),
+                    source_bgr=style_bgr,
+                )
+                translated_occupancy = timed_substage(
+                    "translated_text_occupancy",
+                    _translated_text_occupancy_metrics,
+                    _c_cleaned,
+                    _c_rendered,
+                    group,
+                )
+                redraw_elapsed = time.perf_counter() - redraw_started
+                typography_seconds += redraw_elapsed
+                redraw_seconds += redraw_elapsed
+                _c_allowed = _draw_allowed_group_mask(
+                    original.shape,
+                    group,
+                    cleanup_mask=_c_mask,
+                )
+                quality_started = time.perf_counter()
+                _c_rendered, _c_summary = timed_substage(
+                    "enforce_visual_bounds",
+                    _enforce_visual_bounds,
+                    before_group,
+                    _c_rendered,
+                    _c_allowed,
+                    group=group,
+                    mask_metrics=_c_metrics,
+                )
+                quality_seconds += time.perf_counter() - quality_started
+                _c_summary.update(translated_occupancy)
+                _c_summary["source_text_removal"] = dict(_cached_clean["source_text_removal"])
+                _c_summary["source_removal_status"] = _cached_clean["source_removal_status"]
+                _c_summary["strategy"] = _c_strategy
+                for _k in (
+                    "mask_pixels",
+                    "mask_page_area_ratio",
+                    "mask_to_text_area_ratio",
+                    "fill_mask_pixels",
+                    "fill_mask_page_area_ratio",
+                    "changed_pixels_inside_fill_mask",
+                    "changed_pixels_outside_fill_mask",
+                ):
+                    if _k in _c_metrics:
+                        _c_summary[_k] = _c_metrics[_k]
+                _c_summary["inpaint_method"] = _c_metrics.get("inpaint_method") or _c_strategy
+                group.visual_attempts.append(_c_summary)
+                if (
+                    _c_summary.get("visual_validation_passed")
+                    and group.text_overflow_ratio <= config.MAX_TEXT_OVERFLOW_RATIO
+                ):
+                    final = _c_rendered
+                    accepted = True
+                    cache_hit_accepted = True
+                    _cached_clean_roi = (_cy0, _cy1, _cx0, _cx1, _chg, _c_cleaned)
+                    accepted_cleanup_mask = _c_mask
+                    accepted_strategy = _c_strategy
+                    accepted_allowed_mask = _c_allowed
+                    group.visual_validation = _c_summary
+                    group.redrawn = True
+                    _review_reason = (
+                        group.translation_final_reason
+                        if terminology_review_render_candidate(group)
+                        else ""
+                    )
+                    _set_translation_terminal_state(
+                        group,
+                        "manual_review" if _review_reason else "translated",
+                        _review_reason or group.translation_validation_reason or "ok",
+                        preserved_original=False,
+                    )
         for strategy in _cleanup_strategies(group):
+            if accepted:
+                break
             if straight_to_lama and strategy != "source_scoped":
                 continue
             group.spatial_harmonic_gate_rejected = False
@@ -3585,14 +3761,15 @@ def _render_analyzed_image(
                     )
                 page_pixels = max(1, int(original.shape[0] * original.shape[1]))
                 mask_pixels = int(np.count_nonzero(cleanup_mask)) if cleanup_mask is not None else 0
-                fill_mask = (
+                raw_fill_mask = (
                     (_grown_fill_mask(group, cleanup_mask) > 0)
                     if cleanup_mask is not None and np.any(cleanup_mask)
                     else np.zeros(original.shape[:2], dtype=bool)
                 )
+                raw_fill_mask_pixels = int(np.count_nonzero(raw_fill_mask))
                 # The ring a fill recorded as authorized (measured halo) is part of
                 # the effective fill area, not a leak out of it.
-                fill_mask = fill_mask | _authorized_fill_extension(group, fill_mask.shape)
+                fill_mask = raw_fill_mask | _authorized_fill_extension(group, raw_fill_mask.shape)
                 fill_mask_pixels = int(np.count_nonzero(fill_mask))
                 text_pixels = max(1, int(mask_metrics.get("text_component_pixels", 0) or 0))
                 changed_base = _inpaint_change_metrics(before_group, cleaned, cleanup_mask)
@@ -3638,10 +3815,10 @@ def _render_analyzed_image(
                         or strategy
                     ),
                 })
+                _bg_type_eff = str(mask_metrics.get("background_type") or group.background_type).lower()
                 complex_background = (
-                    (str(mask_metrics.get("background_type") or group.background_type).lower()
-                     in {"textured_art", "speed_lines", "sfx_area", "unknown"}
-                     and not (str(group.background_type).lower() == "textured_art"
+                    (_bg_type_eff in {"textured_art", "speed_lines", "sfx_area", "unknown"}
+                     and not (_bg_type_eff in {"textured_art", "unknown"}
                               and _ring_proven_uniform_solid(getattr(group, "background_metrics", {}))))
                     or str((getattr(group, "background_metrics", {}) or {}).get(
                         "local_background_class", ""
@@ -3652,7 +3829,7 @@ def _render_analyzed_image(
                 # grow that mask moderately (its halo), never stand on art far beyond it.
                 outlined_fill_ok = (
                     float(mask_metrics.get("mask_to_text_area_ratio") or 99.0) <= 2.0
-                    and fill_mask_pixels <= 1.5 * max(1, mask_pixels)
+                    and raw_fill_mask_pixels <= 1.5 * max(1, mask_pixels)
                 )
                 if (complex_background and mask_metrics["fill_mask_to_text_area_ratio"] > 2.0
                         and not outlined_fill_ok):
@@ -4171,17 +4348,57 @@ def _render_analyzed_image(
             text_mask = cv2.bitwise_or(text_mask, accepted_cleanup_mask)
             allowed_mask = cv2.bitwise_or(allowed_mask, accepted_allowed_mask)
             commit_started = time.perf_counter()
-            inpainted = timed_substage("commit_accepted_clean", _apply_cleanup_mask,
-                inpainted,
-                original,
-                group,
-                accepted_cleanup_mask,
-                strategy=accepted_strategy,
-                accepted_candidate=accepted_cleaned_bgr,
-            )
+            if cache_hit_accepted and _cached_clean_roi is not None:
+                _cy0, _cy1, _cx0, _cx1, _chg, _c_cleaned = _cached_clean_roi
+                inpainted = inpainted.copy()
+                inpainted[_cy0:_cy1, _cx0:_cx1][_chg] = _c_cleaned[_cy0:_cy1, _cx0:_cx1][_chg]
+            else:
+                inpainted = timed_substage("commit_accepted_clean", _apply_cleanup_mask,
+                    inpainted,
+                    original,
+                    group,
+                    accepted_cleanup_mask,
+                    strategy=accepted_strategy,
+                    accepted_candidate=accepted_cleaned_bgr,
+                )
             commit_elapsed = time.perf_counter() - commit_started
             cleanup_seconds += commit_elapsed
             inpaint_seconds += commit_elapsed
+            if (
+                typeset
+                and not cache_hit_accepted
+                and not getattr(group, "spatial_harmonic_gate_rejected", False)
+                and not bool((group.mask_metrics or {}).get("art_fidelity_uncertain"))
+                and accepted_cleanup_mask is not None
+                and np.any(accepted_cleanup_mask)
+            ):
+                _full_chg = np.asarray(accepted_cleanup_mask) > 0
+                _auth_ext = getattr(group, "authorized_fill_extension", None)
+                if isinstance(_auth_ext, np.ndarray) and _auth_ext.shape == original.shape[:2]:
+                    _full_chg = _full_chg | (_auth_ext > 0)
+                _ry0, _ry1, _rx0, _rx1 = _mask_bbox_bounds(_full_chg, pad=4)
+                if _ry1 > _ry0 and _rx1 > _rx0:
+                    group._cached_accepted_clean = {
+                        "key": _cache_key,
+                        "shape": original.shape[:2],
+                        "roi": (_ry0, _ry1, _rx0, _rx1),
+                        "cleanup_mask_roi": (np.asarray(accepted_cleanup_mask[_ry0:_ry1, _rx0:_rx1]) > 0).copy(),
+                        "changed_mask_roi": _full_chg[_ry0:_ry1, _rx0:_rx1].copy(),
+                        "cleaned_roi": inpainted[_ry0:_ry1, _rx0:_rx1].copy(),
+                        "auth_ext_roi": (_auth_ext[_ry0:_ry1, _rx0:_rx1].copy()
+                                         if isinstance(_auth_ext, np.ndarray) and _auth_ext.shape == original.shape[:2] else None),
+                        "strategy": accepted_strategy,
+                        "mask_metrics": dict(group.mask_metrics or {}),
+                        "background_type": group.background_type,
+                        "background_metrics": (
+                            dict(group.background_metrics)
+                            if isinstance(group.background_metrics, dict)
+                            else group.background_metrics
+                        ),
+                        "spatial_harmonic_gate_rejected": bool(getattr(group, "spatial_harmonic_gate_rejected", False)),
+                        "source_text_removal": dict((group.visual_validation or {}).get("source_text_removal") or {}),
+                        "source_removal_status": (group.visual_validation or {}).get("source_removal_status"),
+                    }
             if group.spatial_harmonic_gate_rejected:
                 from komyst.clean.disposition import RegionDisposition
                 group.clean_disposition = RegionDisposition.REVIEW_OCR.value
@@ -4296,12 +4513,14 @@ def _render_analyzed_image(
                 group.render_mode = label_mode
                 # The caption settles what the render attempts flagged; a review
                 # raised before rendering (OCR or evidence findings) still stands.
-                group.manual_review_required = bool(getattr(group, "_review_before_render", False))
+                group.manual_review_required = label_mode == "art_outlined_label" or bool(getattr(group, "_review_before_render", False))
                 group.render_disposition = RENDER_WITH_REVIEW if group.manual_review_required else RENDER_CLEAN
                 group.render_disposition_reason = f"translation_label_{label_mode}"
                 group.translation_quality_impact = "review_required" if group.manual_review_required else "none"
                 _set_translation_terminal_state(
                     group, "translated", f"translation_label_{label_mode}", preserved_original=False)
+                group.fill_alternatives = []
+                group._fill_source_bgr = None
                 continue
             final = before_group
             group.redrawn = False
@@ -4319,6 +4538,8 @@ def _render_analyzed_image(
                 "translation_not_rendered_after_validation",
                 candidate=group.translation_candidate or group.translation,
             )
+        group.fill_alternatives = []
+        group._fill_source_bgr = None
 
     # Target-invalid story regions never enter ``valid_groups`` because their
     # translated page must fail closed.  They still belong in the CLEAN artifact
@@ -4333,6 +4554,15 @@ def _render_analyzed_image(
         inpaint_seconds += clean_elapsed
         if clean_ok and clean_mask is not None:
             text_mask = cv2.bitwise_or(text_mask, clean_mask)
+        group.fill_alternatives = []
+        group._fill_source_bgr = None
+
+    # Release transient full-page scratch buffers retained on groups during cleanup
+    # so multi-page runs do not accumulate >40 MB/group of stale full-page arrays.
+    for _g in groups:
+        _g.fill_alternatives = []
+        _g._fill_source_bgr = None
+        _g.structure_protect_mask = None
 
     if not typeset:
         # No glyphs were drawn: the cleaned buffer IS the page the caller receives.
@@ -4554,7 +4784,17 @@ def _line_ignore_reason(line, image_shape):
         1,
         len(re.sub(r"\s+", "", semantic_span)),
     )
-    if upper not in SHORT_REAL_TEXTS and alpha_ratio < 0.45 and not _holds_real_word(text):
+    dotted_initialism = bool(
+        len(useful_chars) >= 2
+        and float(line.confidence or 0.0) >= 0.6
+        and re.search(r"(?<![A-Za-z])(?:[A-Za-z]\.){2,}", text)
+    )
+    if (
+        upper not in SHORT_REAL_TEXTS
+        and alpha_ratio < 0.45
+        and not _holds_real_word(text)
+        and not dotted_initialism
+    ):
         return "low_alpha_ratio"
 
     if _looks_like_noise(text) and not _verified_sweep_display_read(line):
@@ -4596,7 +4836,7 @@ def _looks_like_noise(text):
     # legitimate placeholders inside real speech, not noise. Neutralize them so
     # they do not inflate the odd-character ratio and drop translatable dialogue.
     sanitized = re.sub(
-        r"(?<=[A-Za-z])[*#]+",
+        r"(?:(?<=[A-Za-zА-Яа-яЁё])[*#]+|(?<!\S)\*{1,3}(?=[A-Za-zА-Яа-яЁё0-9]{2,}))",
         lambda match: "." * len(match.group()),
         text,
     )
@@ -4607,6 +4847,11 @@ def _looks_like_noise(text):
     )
     if odd / max(1, len(sanitized)) > 0.28:
         return True
+
+    # Leading UI/comment handle lines with obfuscated timestamps (**btXX.XX.XXXXX:Xx)
+    # carry many uppercase consonant runs without being random OCR noise.
+    if _COMMENT_HANDLE_RE.match(str(text or "")):
+        return False
 
     # A run of Latin letters without a vowel is noise; Hangul/kana/CJK have no Latin vowels.
     letters = [char for char in unicodedata.normalize("NFKD", text) if "A" <= char.upper() <= "Z"]
@@ -4668,6 +4913,151 @@ def _group_is_vertical_cjk(group):
         _vertical_cjk_line(line) for line in lines)
 
 
+_COMMENT_HANDLE_RE = re.compile(r"^\s*(?:\*{2,}|@)[A-Za-zА-Яа-яЁё0-9_*|:. -]{2,}")
+
+
+def _poly_edge_dims_from_array(raw_poly):
+    """Return ``(poly_w, poly_h, dx, dy)`` from a 4+ point polygon, or ``None``."""
+    if raw_poly is None:
+        return None
+    poly = np.asarray(raw_poly, dtype=np.float32)
+    if poly.ndim != 2 or poly.shape[0] < 4 or poly.shape[1] < 2:
+        return None
+    pts = poly[:4, :2]
+    if not np.all(np.isfinite(pts)):
+        return None
+    p0, p1, p2, p3 = pts[0], pts[1], pts[2], pts[3]
+    w_top = float(np.linalg.norm(p1 - p0))
+    w_bot = float(np.linalg.norm(p2 - p3))
+    h_left = float(np.linalg.norm(p3 - p0))
+    h_right = float(np.linalg.norm(p2 - p1))
+    poly_w = 0.5 * (w_top + w_bot)
+    poly_h = 0.5 * (h_left + h_right)
+    edge = (p1 - p0) + (p2 - p3)
+    return poly_w, poly_h, float(edge[0]), float(edge[1])
+
+
+def _polygon_edge_dims(line):
+    """Return ``(poly_w, poly_h, dx, dy)`` for ``line.polygon``, or ``None``."""
+    return _poly_edge_dims_from_array(getattr(line, "polygon", None))
+
+
+def _line_poly_points(line) -> np.ndarray:
+    """Return ``(N, 2)`` float32 polygon points for ``line``, falling back to ``line.box``."""
+    raw_poly = getattr(line, "polygon", None)
+    if raw_poly is not None:
+        poly = np.asarray(raw_poly, dtype=np.float32)
+        if (
+            poly.ndim == 2
+            and poly.shape[0] >= 3
+            and poly.shape[1] >= 2
+            and np.all(np.isfinite(poly[:, :2]))
+        ):
+            return poly[:, :2]
+    x, y, w, h = getattr(line, "box", None) or (0, 0, 1, 1)
+    w = max(1, int(w))
+    h = max(1, int(h))
+    return np.array(
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+        dtype=np.float32,
+    )
+
+
+def _group_poly_points(group):
+    """Concatenate valid polygon vertices across ``group.lines``, or ``None``."""
+    pts = []
+    for ln in (getattr(group, "lines", None) or ()):
+        raw_poly = getattr(ln, "polygon", None)
+        if raw_poly is None:
+            continue
+        arr = np.asarray(raw_poly, dtype=np.float32)
+        if (
+            arr.ndim == 2
+            and arr.shape[0] >= 3
+            and arr.shape[1] >= 2
+            and np.all(np.isfinite(arr[:, :2]))
+        ):
+            pts.append(arr[:, :2])
+    return np.vstack(pts) if pts else None
+
+
+def _poly_angle_degrees(raw_poly) -> float:
+    """Baseline tilt angle in degrees in ``[-45, 45]`` from a 4+ point polygon."""
+    dims = _poly_edge_dims_from_array(raw_poly)
+    if dims is None:
+        return 0.0
+    poly_w, poly_h, dx, dy = dims
+    if poly_w < max(24.0, poly_h * 1.15):
+        return 0.0
+    ang = math.degrees(math.atan2(dy, dx))
+    return ang if -45.0 <= ang <= 45.0 else 0.0
+
+
+def _line_angle_degrees(line) -> float:
+    """Baseline tilt angle in degrees in ``[-45, 45]`` from ``line.polygon``, else ``0.0``."""
+    return _poly_angle_degrees(getattr(line, "polygon", None))
+
+
+def _line_true_height(line, vertical_source: bool = False) -> float:
+    """True glyph-band height of ``line``, uninflated by polygon rotation."""
+    box = getattr(line, "box", None) or (0, 0, 1, 1)
+    if vertical_source:
+        return float(box[2])
+    dims = _polygon_edge_dims(line)
+    if dims is not None:
+        poly_w, poly_h, _dx, _dy = dims
+        if poly_h > 0.0 and poly_w >= poly_h * 0.8:
+            return max(1.0, min(float(box[3]), poly_h))
+    return float(max(1, box[3]))
+
+
+def _line_true_area(line) -> float:
+    """Polygon area ``poly_w * poly_h`` when tilted, else axis-aligned ``box`` area."""
+    dims = _polygon_edge_dims(line)
+    if dims is not None and abs(_line_angle_degrees(line)) >= 5.0:
+        return max(1.0, dims[0] * dims[1])
+    box = getattr(line, "box", None) or (0, 0, 1, 1)
+    return float(max(1, box[2]) * max(1, box[3]))
+
+
+def _group_tilt_angle_degrees(group) -> float:
+    """Median tilt angle of ``group`` in degrees when ``abs >= 5.0``, else ``0.0``."""
+    lines = getattr(group, "lines", None) or ()
+    if not lines or _group_is_vertical_cjk(group):
+        return 0.0
+    angles = []
+    for ln in lines:
+        dims = _polygon_edge_dims(ln)
+        if dims is None:
+            continue
+        poly_w, poly_h, _dx, _dy = dims
+        if poly_w >= max(24.0, poly_h * 1.15):
+            angles.append(_line_angle_degrees(ln))
+    if not angles:
+        return 0.0
+    med = float(np.median(angles))
+    return med if abs(med) >= 5.0 else 0.0
+
+
+def _rotated_bounds_of_polygons(polygons, theta_rad: float) -> tuple[float, float, float, float]:
+    """Bounds ``(u_min, v_min, u_max, v_max)`` of polygons in frame rotated by ``theta_rad``."""
+    pts_list = []
+    for poly in polygons:
+        if poly is None:
+            continue
+        arr = np.asarray(poly, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] >= 1 and arr.shape[1] >= 2:
+            pts_list.append(arr[:, :2])
+    if not pts_list:
+        return (0.0, 0.0, 0.0, 0.0)
+    pts = np.vstack(pts_list)
+    c = math.cos(float(theta_rad))
+    s = math.sin(float(theta_rad))
+    u = pts[:, 0] * c + pts[:, 1] * s
+    v = -pts[:, 0] * s + pts[:, 1] * c
+    return float(np.min(u)), float(np.min(v)), float(np.max(u)), float(np.max(v))
+
+
 def reading_order(lines):
     """Lines of a text region in reading order: rows top to bottom, then left to right.
 
@@ -4700,16 +5090,61 @@ def reading_order(lines):
             else:
                 columns_v.append([left, right, [line]])
         return [line for column in columns_v for line in sorted(column[2], key=lambda item: item.box[1])]
+
+    tilt_angles = [
+        _line_angle_degrees(ln)
+        for ln in lines
+        if (dims := _polygon_edge_dims(ln)) is not None and dims[0] >= max(24.0, dims[1] * 1.15)
+    ]
+    tilt = float(np.median(tilt_angles)) if tilt_angles else 0.0
+    if abs(tilt) >= 5.0:
+        theta = math.radians(tilt)
+        rot_items = []
+        for ln in lines:
+            u0, v0, u1, v1 = _rotated_bounds_of_polygons([_line_poly_points(ln)], theta)
+            rot_items.append((ln, u0, v0, u1, v1))
+        rows = []
+        for ln, u0, v0, u1, v1 in sorted(rot_items, key=lambda item: (item[2], item[1])):
+            for row in rows:
+                overlap = min(row[1], v1) - max(row[0], v0)
+                if overlap >= 0.5 * min(max(1.0, v1 - v0), max(1.0, row[1] - row[0])):
+                    u_stacked = any(
+                        (min(u1, ou1) - max(u0, ou0))
+                        >= 0.35 * min(max(1.0, u1 - u0), max(1.0, ou1 - ou0))
+                        for _oln, ou0, ou1 in row[2]
+                    )
+                    if u_stacked:
+                        continue
+                    row[0] = min(row[0], v0)
+                    row[1] = max(row[1], v1)
+                    row[2].append((ln, u0, u1))
+                    break
+            else:
+                rows.append([v0, v1, [(ln, u0, u1)]])
+        return [ln for row in rows for ln, _u0, _u1 in sorted(row[2], key=lambda item: item[1])]
+
     columns = _text_columns(lines)
     if columns:
         return [line for column in columns for line in reading_order(column)]
     rows = []
     for line in sorted(lines or [], key=lambda item: (item.box[1], item.box[0])):
+        left = line.box[0]
+        right = left + max(1, line.box[2])
         top = line.box[1]
         bottom = top + max(1, line.box[3])
         for row in rows:
             overlap = min(row[1], bottom) - max(row[0], top)
             if overlap >= 0.5 * min(bottom - top, row[1] - row[0]):
+                # Two lines of the same horizontal row sit side by side; stacked
+                # slanted lines overlap both vertically and horizontally and must
+                # stay in separate rows ordered top to bottom.
+                h_stacked = any(
+                    (min(right, other.box[0] + max(1, other.box[2])) - max(left, other.box[0]))
+                    >= 0.35 * min(right - left, max(1, other.box[2]))
+                    for other in row[2]
+                )
+                if h_stacked:
+                    continue
                 row[0] = min(row[0], top)
                 row[1] = max(row[1], bottom)
                 row[2].append(line)
@@ -4734,7 +5169,9 @@ def _balloon_border_mask(image_bgr, lines):
         return None
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     heights = [
-        min(int(line.box[2]), int(line.box[3])) if _vertical_cjk_line(line) else int(line.box[3])
+        min(float(line.box[2]), float(line.box[3]))
+        if _vertical_cjk_line(line)
+        else _line_true_height(line)
         for line in lines if line.box[3] > 0 and line.box[2] > 0
     ]
     glyph = float(np.median(heights)) if heights else 20.0
@@ -4747,9 +5184,168 @@ def _balloon_border_mask(image_bgr, lines):
     return gray, thick_big
 
 
-def _border_separates(border, line_box, group):
-    """A long dark stroke crosses the gap between ``line_box`` and the group's
-    nearest line, both lettered on a light background: two touching balloons."""
+def _poly_or_box_centroid(box, poly):
+    if poly is not None:
+        arr = np.asarray(poly, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 2 and np.all(np.isfinite(arr[:, :2])):
+            c = np.mean(arr[:, :2], axis=0)
+            return float(c[0]), float(c[1])
+    x, y, w, h = (float(v) for v in box)
+    return x + w / 2.0, y + h / 2.0
+
+
+def _divider_separates_lines(image_bgr, box_a, box_b, poly_a=None, poly_b=None):
+    """Detect a continuous horizontal or slanted straight divider line
+    or card boundary edge separating two vertically stacked OCR lines.
+
+    Works on both light and dark UI screens/cards (news feeds, comment lists,
+    tilted phone screens up to +-38 deg) while rejecting letter baselines and
+    textured art by requiring unbroken ridge/step continuity and quiet bands
+    immediately above and below the candidate line.
+    """
+    if image_bgr is None or not getattr(image_bgr, "size", 0):
+        return False
+    h_img, w_img = image_bgr.shape[:2]
+    ax, ay, aw, ah = (int(v) for v in box_a)
+    bx, by, bw, bh = (int(v) for v in box_b)
+    ca = _poly_or_box_centroid(box_a, poly_a)
+    cb = _poly_or_box_centroid(box_b, poly_b)
+    ang_a = _poly_angle_degrees(poly_a)
+    ang_b = _poly_angle_degrees(poly_b)
+    is_tilted = abs(ang_a) >= 5.0 or abs(ang_b) >= 5.0
+
+    if is_tilted:
+        if abs(ang_a) >= 5.0 and abs(ang_b) >= 5.0:
+            tilt_deg = 0.5 * (ang_a + ang_b)
+        else:
+            tilt_deg = ang_a if abs(ang_a) >= 5.0 else ang_b
+        theta = math.radians(tilt_deg)
+        c_t, s_t = math.cos(theta), math.sin(theta)
+        va = -ca[0] * s_t + ca[1] * c_t
+        vb = -cb[0] * s_t + cb[1] * c_t
+        if va > vb:
+            ax, ay, aw, ah, bx, by, bw, bh = bx, by, bw, bh, ax, ay, aw, ah
+            ca, cb = cb, ca
+        if abs(vb - va) < 8.0:
+            return False
+        y1 = max(0, min(ay, by) - 6)
+        y2 = min(h_img, max(ay + ah, by + bh) + 6)
+    else:
+        if ca[1] > cb[1]:
+            ax, ay, aw, ah, bx, by, bw, bh = bx, by, bw, bh, ax, ay, aw, ah
+            ca, cb = cb, ca
+        dy_c = cb[1] - ca[1]
+        dx_c = abs(cb[0] - ca[0])
+        if dy_c < 8.0 or (dx_c > dy_c * 2.2 and min(ay + ah, by + bh) - max(ay, by) > 0.4 * min(ah, bh)):
+            return False
+        y1 = max(0, int(ay + ah * 0.15))
+        y2 = min(h_img, int(by + bh * 0.85))
+
+    x1 = max(0, min(ax, bx) - 12)
+    x2 = min(w_img, max(ax + aw, bx + bw) + 12)
+    if x2 - x1 < 40 or y2 - y1 < 12:
+        return False
+
+    roi = image_bgr[y1:y2, x1:x2]
+    roi_f = cv2.GaussianBlur(roi.astype(np.float32), (3, 3), 0.6)
+    gy = np.max(np.abs(cv2.Sobel(roi_f, cv2.CV_32F, 0, 1, ksize=3)), axis=2)
+    gx = np.max(np.abs(cv2.Sobel(roi_f, cv2.CV_32F, 1, 0, ksize=3)), axis=2)
+
+    horiz_edge = ((gy >= 12.0) & (gy >= gx * 0.80)).astype(np.uint8) * 255
+    span_w = max(aw, bw)
+    min_len = max(70, int(span_w * 0.45))
+    segs = cv2.HoughLinesP(
+        horiz_edge,
+        1,
+        np.pi / 180.0,
+        threshold=max(35, int(min_len * 0.60)),
+        minLineLength=min_len,
+        maxLineGap=4,
+    )
+    if segs is None:
+        return False
+
+    p0 = (ca[0] - x1, ca[1] - y1)
+    p1 = (cb[0] - x1, cb[1] - y1)
+    mx = (p0[0] + p1[0]) / 2.0
+    rh, rw = roi.shape[:2]
+
+    for seg in segs.reshape(-1, 4):
+        sx1, sy1, sx2, sy2 = (float(v) for v in seg)
+        if sx2 < sx1:
+            sx1, sy1, sx2, sy2 = sx2, sy2, sx1, sy1
+        length = float(np.hypot(sx2 - sx1, sy2 - sy1))
+        if length < min_len:
+            continue
+        angle = abs(float(np.degrees(np.arctan2(sy2 - sy1, sx2 - sx1))))
+        if angle > 38.0:
+            continue
+        if not (min(sx1, sx2) - 24.0 <= mx <= max(sx1, sx2) + 24.0):
+            continue
+        if abs(sx2 - sx1) > 1e-3:
+            slope = (sy2 - sy1) / (sx2 - sx1)
+            d0 = p0[1] - (sy1 + slope * (p0[0] - sx1))
+            d1 = p1[1] - (sy1 + slope * (p1[0] - sx1))
+            if not ((d0 <= -4.0 and d1 >= 4.0) or (d1 <= -4.0 and d0 >= 4.0)):
+                continue
+        else:
+            y_at_m = (sy1 + sy2) / 2.0
+            if not (p0[1] + 4.0 < y_at_m < p1[1] - 4.0):
+                continue
+
+        n_pts = max(20, int(length))
+        ts = np.linspace(0.0, 1.0, n_pts)
+        xs = np.clip(np.round(sx1 + (sx2 - sx1) * ts).astype(int), 0, rw - 1)
+        ys = np.round(sy1 + (sy2 - sy1) * ts).astype(int)
+        valid = (ys >= 5) & (ys < rh - 5)
+        if int(np.sum(valid)) < max(20, int(min_len * 0.8)):
+            continue
+        xs = xs[valid]
+        ys = ys[valid]
+
+        # Quiet bands 4px above and below reject text baselines/cap-heights.
+        if float(np.mean(gx[ys - 4, xs] < 28.0)) < 0.50:
+            continue
+        if float(np.mean(gx[ys + 4, xs] < 28.0)) < 0.50:
+            continue
+
+        p_above = roi_f[ys - 4, xs]
+        p_below = roi_f[ys + 4, xs]
+        p_0 = roi_f[ys, xs]
+        p_m1 = roi_f[ys - 1, xs]
+        p_p1 = roi_f[ys + 1, xs]
+        diff_a = np.maximum(
+            np.max(np.abs(p_0 - p_above), axis=1),
+            np.maximum(
+                np.max(np.abs(p_m1 - p_above), axis=1),
+                np.max(np.abs(p_p1 - p_above), axis=1),
+            ),
+        )
+        diff_b = np.maximum(
+            np.max(np.abs(p_0 - p_below), axis=1),
+            np.maximum(
+                np.max(np.abs(p_m1 - p_below), axis=1),
+                np.max(np.abs(p_p1 - p_below), axis=1),
+            ),
+        )
+        ridge_cov = float(np.mean((diff_a >= 5.0) & (diff_b >= 5.0)))
+        if ridge_cov >= 0.72:
+            return True
+
+        delta = p_above - p_below
+        med_delta = np.median(delta, axis=0)
+        dom_ch = int(np.argmax(np.abs(med_delta)))
+        sign = 1.0 if med_delta[dom_ch] >= 0.0 else -1.0
+        step_cov = float(np.mean((delta[:, dom_ch] * sign) >= 10.0))
+        if step_cov >= 0.78:
+            return True
+
+    return False
+
+
+def _border_separates(border, line_box, group, image_bgr=None, line_poly=None):
+    """A long dark stroke or straight UI divider/card edge crosses the gap
+    between ``line_box`` and the group's nearest line."""
     if border is None or not group.lines:
         return False
     gray, big = border
@@ -4769,9 +5365,24 @@ def _border_separates(border, line_box, group):
         return float(np.percentile(ring, 70)) if ring.size else 255.0
 
     lx, ly, lw, lh = (int(v) for v in line_box)
-    center = np.array([lx + lw / 2.0, ly + lh / 2.0])
-    nearest = min(group.lines, key=lambda item: float(np.hypot(
-        item.box[0] + item.box[2] / 2.0 - center[0], item.box[1] + item.box[3] / 2.0 - center[1])))
+    lcx, lcy = _poly_or_box_centroid(line_box, line_poly)
+    nearest = min(
+        group.lines,
+        key=lambda item: float(
+            np.hypot(
+                *_poly_or_box_centroid(item.box, getattr(item, "polygon", None))
+                - np.array([lcx, lcy])
+            )
+        ),
+    )
+    if image_bgr is not None and _divider_separates_lines(
+        image_bgr,
+        nearest.box,
+        line_box,
+        poly_a=getattr(nearest, "polygon", None),
+        poly_b=line_poly,
+    ):
+        return True
     p70_line = ring_p70(line_box)
     p70_near = ring_p70(nearest.box)
     if (p70_line >= 200 and p70_near <= 135) or (p70_near >= 200 and p70_line <= 135):
@@ -4801,19 +5412,134 @@ def _border_separates(border, line_box, group):
     return False
 
 
+def _order_lines_for_grouping(lines):
+    """Order lines top-to-bottom within upright and tilted orientation clusters."""
+    lines_list = list(lines or [])
+    if not lines_list:
+        return []
+    line_angles = [_line_angle_degrees(ln) for ln in lines_list]
+    if not any(abs(ang) >= 5.0 for ang in line_angles):
+        return sorted(lines_list, key=lambda item: (item.box[1], item.box[0]))
+
+    wide_tilted = [
+        (idx, ln, line_angles[idx])
+        for idx, ln in enumerate(lines_list)
+        if abs(line_angles[idx]) >= 5.0
+    ]
+    eff_angles = list(line_angles)
+    for idx, ln in enumerate(lines_list):
+        if abs(eff_angles[idx]) >= 5.0:
+            continue
+        dims = _polygon_edge_dims(ln)
+        if dims is not None and dims[0] >= max(40.0, dims[1] * 1.3):
+            continue
+        cx, cy = _poly_or_box_centroid(ln.box, getattr(ln, "polygon", None))
+        reach = max(60.0, 2.5 * _line_true_height(ln))
+        best = None
+        for _widx, wln, wang in wide_tilted:
+            wx, wy, ww, wh = wln.box
+            dx = max(wx - cx, 0.0, cx - (wx + ww))
+            dy = max(wy - cy, 0.0, cy - (wy + wh))
+            dist = math.hypot(dx, dy)
+            if dist <= reach and (best is None or dist < best[0]):
+                best = (dist, wang)
+        if best is not None:
+            eff_angles[idx] = best[1]
+
+    upright = []
+    tilted_buckets = []
+    for ln, ang in zip(lines_list, eff_angles):
+        if abs(ang) < 5.0:
+            upright.append(ln)
+            continue
+        for bucket in tilted_buckets:
+            med = float(np.median([a for _, a in bucket]))
+            if abs(ang - med) <= 6.5:
+                bucket.append((ln, ang))
+                break
+        else:
+            tilted_buckets.append([(ln, ang)])
+
+    ordered = sorted(upright, key=lambda item: (item.box[1], item.box[0]))
+    for bucket in tilted_buckets:
+        med = float(np.median([a for _, a in bucket]))
+        theta = math.radians(med)
+        rot_items = []
+        for ln, _ in bucket:
+            u0, v0, _u1, _v1 = _rotated_bounds_of_polygons([_line_poly_points(ln)], theta)
+            rot_items.append((v0, u0, ln))
+        ordered.extend(item[2] for item in sorted(rot_items, key=lambda it: (round(it[0], 1), it[1])))
+    return ordered
+
+
+def _matching_group_vertical_distance(line, group) -> float:
+    """Vertical separation between ``line`` and ``group`` for tie-breaking matches."""
+    tilt = _group_tilt_angle_degrees(group)
+    if abs(tilt) >= 5.0:
+        theta = math.radians(tilt)
+        _gu0, gv0, _gu1, gv1 = _rotated_bounds_of_polygons(
+            [_line_poly_points(o) for o in group.lines], theta
+        )
+        _lu0, lv0, _lu1, lv1 = _rotated_bounds_of_polygons([_line_poly_points(line)], theta)
+        if min(gv1, lv1) - max(gv0, lv0) >= 0.5 * min(max(1.0, gv1 - gv0), max(1.0, lv1 - lv0)):
+            return 0.0
+        return abs(lv0 - gv1)
+    gx, gy, gw, gh = group.box
+    lx, ly, lw, lh = line.box
+    if min(gy + gh, ly + lh) - max(gy, ly) >= 0.5 * min(max(1, gh), max(1, lh)):
+        return 0.0
+    return float(abs(ly - (gy + gh)))
+
+
 def _group_lines(lines, page_index=None, image_bgr=None):
     groups = []
     border = _balloon_border_mask(image_bgr, lines)
+    ordered_lines = _order_lines_for_grouping(lines)
+    had_tilted = any(abs(_line_angle_degrees(ln)) >= 5.0 for ln in ordered_lines)
 
-    for line in sorted(lines, key=lambda item: (item.box[1], item.box[0])):
-        target = None
+    for line in ordered_lines:
+        matches = []
         for group in groups:
             record_count("group_lines.pair_checks", 1, page_index=page_index)
             with profile_step("group_lines.line_belongs_to_group", page_index=page_index):
-                belongs = _line_belongs_to_group(line, group) and not _border_separates(border, line.box, group)
+                belongs = _line_belongs_to_group(line, group) and not _border_separates(
+                    border,
+                    line.box,
+                    group,
+                    image_bgr=image_bgr,
+                    line_poly=getattr(line, "polygon", None),
+                )
+            if (
+                belongs
+                and not _group_is_vertical_cjk(group)
+                and abs(_group_tilt_angle_degrees(group)) < 5.0
+            ):
+                gx, gy, gw, gh = group.box
+                lx, ly, lw, lh = line.box
+                span_x0, span_x1 = min(gx, lx), max(gx + gw, lx + lw)
+                for other in groups:
+                    if other is group or not other.lines:
+                        continue
+                    if not all(
+                        region_taxonomy.looks_like_url(str(getattr(ln, "text", "") or ""))
+                        for ln in other.lines
+                    ):
+                        continue
+                    ox, oy, ow, oh = other.box
+                    ocy = oy + oh / 2.0
+                    if (
+                        gy + gh - 6 <= ocy <= ly + 6
+                        and min(span_x1, ox + ow) - max(span_x0, ox) > 0.25 * max(1, ow)
+                    ):
+                        belongs = False
+                        break
             if belongs:
-                target = group
-                break
+                matches.append(group)
+        target = (
+            min(matches, key=lambda g: _matching_group_vertical_distance(line, g))
+            if len(matches) > 1
+            else (matches[0] if matches else None)
+        )
 
         if target is None:
             target = TextGroup(group_id=f"BALAO_{len(groups) + 1}")
@@ -4849,13 +5575,127 @@ def _group_lines(lines, page_index=None, image_bgr=None):
             if merged_any:
                 break
 
+    # Horizontal same-row bridge: word-split lines on the same horizontal reading row
+    # (e.g. a second fragment whose box y sits 1-2 px above the first fragment, so
+    # sorting by (y, x) visited an unattached middle segment first) merge transitively
+    # unless a real balloon border or divider separates them.
+    def _group_is_url(g):
+        return bool(g.lines) and all(
+            region_taxonomy.looks_like_url(str(getattr(ln, "text", "") or ""))
+            for ln in g.lines
+        )
+
+    def _group_can_same_row_bridge(g):
+        if not g.lines or _group_is_vertical_cjk(g):
+            return False
+        if abs(_group_tilt_angle_degrees(g)) >= 5.0:
+            return False
+        if any(_COMMENT_HANDLE_RE.match(str(getattr(ln, "text", "") or "")) for ln in g.lines):
+            return False
+        return True
+
+    def _ring_backdrop_signature(box):
+        if image_bgr is None or not getattr(image_bgr, "size", 0):
+            return None
+        ih, iw = image_bgr.shape[:2]
+        x, y, w, h = (int(v) for v in box)
+        pad = 6
+        x1, y1 = max(0, x - pad), max(0, y - pad)
+        x2, y2 = min(iw, x + w + pad), min(ih, y + h + pad)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        patch = image_bgr[y1:y2, x1:x2]
+        mask = np.ones(patch.shape[:2], dtype=bool)
+        mask[max(0, y - y1):min(y2 - y1, y + h - y1), max(0, x - x1):min(x2 - x1, x + w - x1)] = False
+        ring_bgr = patch[mask]
+        if ring_bgr.shape[0] < 16:
+            return None
+        ring_gray = (
+            0.114 * ring_bgr[:, 0].astype(np.float32)
+            + 0.587 * ring_bgr[:, 1].astype(np.float32)
+            + 0.299 * ring_bgr[:, 2].astype(np.float32)
+        )
+        bright_spread = float(np.percentile(ring_gray, 85) - np.percentile(ring_gray, 40))
+        dark_spread = float(np.percentile(ring_gray, 60) - np.percentile(ring_gray, 15))
+        if bright_spread <= 18.0 and float(np.percentile(ring_gray, 70)) >= 145.0:
+            return np.percentile(ring_bgr, 70, axis=0)
+        if dark_spread <= 18.0 and float(np.percentile(ring_gray, 30)) <= 110.0:
+            return np.percentile(ring_bgr, 30, axis=0)
+        return None
+
+    _ring_sig_cache = {}
+
+    def _same_row_pair_connects(la, lb):
+        if image_bgr is None or not getattr(image_bgr, "size", 0):
+            return False
+        ax, ay, aw, ah = la.box
+        bx, by, bw, bh = lb.box
+        if min(ah, bh) / max(1.0, max(ah, bh)) < 0.70:
+            return False
+        v_ov = min(ay + ah, by + bh) - max(ay, by)
+        if v_ov < 0.65 * max(1, min(ah, bh)):
+            return False
+        h_gap = max(ax, bx) - min(ax + aw, bx + bw)
+        if h_gap > max(18.0, 0.55 * min(ah, bh)):
+            return False
+        la_rid = int((la.metadata or {}).get("visual_white_region_id") or 0)
+        lb_rid = int((lb.metadata or {}).get("visual_white_region_id") or 0)
+        la_encl = bool((la.metadata or {}).get("visual_white_region_enclosed"))
+        lb_encl = bool((lb.metadata or {}).get("visual_white_region_enclosed"))
+        if la_rid and lb_rid and la_rid != lb_rid and (la_encl or lb_encl):
+            return False
+        if not (la_rid and lb_rid and la_rid == lb_rid):
+            sig_a = _ring_sig_cache.setdefault(id(la), _ring_backdrop_signature(la.box))
+            sig_b = _ring_sig_cache.setdefault(id(lb), _ring_backdrop_signature(lb.box))
+            if sig_a is None or sig_b is None:
+                return False
+            if float(np.max(np.abs(sig_a - sig_b))) > 22.0:
+                return False
+        return True
+
+    merged_row = True
+    while merged_row and len(groups) > 1:
+        merged_row = False
+        for i in range(len(groups)):
+            if not _group_can_same_row_bridge(groups[i]):
+                continue
+            i_is_url = _group_is_url(groups[i])
+            for j in range(i + 1, len(groups)):
+                if not _group_can_same_row_bridge(groups[j]):
+                    continue
+                if i_is_url != _group_is_url(groups[j]):
+                    continue
+                if any(
+                    _same_row_pair_connects(la, lb)
+                    and not _border_separates(
+                        border,
+                        lb.box,
+                        groups[i],
+                        image_bgr=image_bgr,
+                        line_poly=getattr(lb, "polygon", None),
+                    )
+                    for la in groups[i].lines
+                    for lb in groups[j].lines
+                ):
+                    groups[i].lines = reading_order(groups[i].lines + groups[j].lines)
+                    groups[i].text = clean_ocr_text(" ".join(item.text for item in groups[i].lines))
+                    groups.pop(j)
+                    merged_row = True
+                    break
+            if merged_row:
+                break
+
     # Two phrases set as side-by-side columns are two utterances (a manga double
     # balloon: "IN FACT, ARE YOU EATING PROPERLY, SENPAI?" beside "YOU'RE MUCH
     # LIGHTER THAN I EXPECTED."). Translated as one block, the Portuguese ran
     # across both outlines; each column is its own group.
     split = []
     for group in groups:
-        columns = None if _group_is_vertical_cjk(group) else _text_columns(group.lines)
+        columns = (
+            None
+            if (_group_is_vertical_cjk(group) or abs(_group_tilt_angle_degrees(group)) >= 5.0)
+            else _text_columns(group.lines)
+        )
         if not columns:
             split.append(group)
             continue
@@ -4864,9 +5704,72 @@ def _group_lines(lines, page_index=None, image_bgr=None):
             part.text = clean_ocr_text(" ".join(item.text for item in part.lines))
             split.append(part)
     split = _merge_contained_groups(split)
+    if had_tilted:
+        split.sort(key=lambda g: (g.box[1], g.box[0]))
     for index, group in enumerate(split, start=1):
         group.group_id = f"BALAO_{index}"
+    _propagate_stack_alignment(split)
     return split
+
+
+def _propagate_stack_alignment(groups):
+    """Propagate flush left/right alignment across vertically stacked card/list groups.
+
+    A single-line or equal-width-line comment sitting in the same vertical column
+    as left-aligned sibling comments (separated by divider lines) cannot prove its
+    alignment from its own lines alone, so it inherits the column's flush edge.
+    """
+    if len(groups) < 2:
+        return
+    explicit = {id(g): _source_text_alignment(g) for g in groups}
+    tilts = {id(g): _group_tilt_angle_degrees(g) for g in groups}
+    has_wide = {
+        id(g): any((_polygon_edge_dims(ln) or (0.0,))[0] >= 80.0 for ln in (getattr(g, "lines", None) or ()))
+        for g in groups
+    }
+    changed = True
+    while changed:
+        changed = False
+        for g in groups:
+            if explicit[id(g)] != "center":
+                continue
+            ang_g = tilts[id(g)]
+            for other in groups:
+                if other is g:
+                    continue
+                other_align = explicit[id(other)]
+                if other_align not in {"left", "right"}:
+                    continue
+                ang_o = tilts[id(other)]
+                if has_wide[id(g)] and has_wide[id(other)]:
+                    if (abs(ang_g) >= 5.0 or abs(ang_o) >= 5.0) and abs(ang_g - ang_o) > 6.5:
+                        continue
+                tilt = ang_o if abs(ang_o) >= 5.0 else (ang_g if abs(ang_g) >= 5.0 else 0.0)
+                if abs(tilt) >= 5.0:
+                    theta = math.radians(tilt)
+                    gu0, gv0, gu1, gv1 = _rotated_bounds_of_polygons(
+                        [_line_poly_points(ln) for ln in (getattr(g, "lines", None) or ())], theta
+                    )
+                    ou0, ov0, ou1, ov1 = _rotated_bounds_of_polygons(
+                        [_line_poly_points(ln) for ln in (getattr(other, "lines", None) or ())], theta
+                    )
+                    gx, gy, gw, gh = gu0, gv0, max(1.0, gu1 - gu0), max(1.0, gv1 - gv0)
+                    ox, oy, ow, oh = ou0, ov0, max(1.0, ou1 - ou0), max(1.0, ov1 - ov0)
+                else:
+                    gx, gy, gw, gh = g.box
+                    ox, oy, ow, oh = other.box
+                v_gap = max(gy - (oy + oh), oy - (gy + gh))
+                if v_gap > max(120, int(max(gh, oh) * 1.8)):
+                    continue
+                h_ov = min(gx + gw, ox + ow) - max(gx, ox)
+                if h_ov < 0.35 * min(max(1, gw), max(1, ow)):
+                    continue
+                edge_diff = abs(gx - ox) if other_align == "left" else abs((gx + gw) - (ox + ow))
+                if edge_diff <= 36:
+                    g.inherited_alignment = other_align
+                    explicit[id(g)] = other_align
+                    changed = True
+                    break
 
 
 def _repair_group_texts(groups):
@@ -4876,6 +5779,21 @@ def _repair_group_texts(groups):
         group_lang = _effective_ocr_lang(group, "")
         if group_lang and not getattr(group, "ocr_lang", None):
             group.ocr_lang = group_lang
+        if (
+            str(group_lang or "").strip().lower() in {"ru", "rus", "russian", "cyrillic"}
+            and re.search(r"[\u0400-\u04ff]", str(group.text or ""))
+        ):
+            line_changed = False
+            for line in group.lines:
+                raw_ln = str(getattr(line, "text", "") or "")
+                if raw_ln and re.search(r"[A-Za-z036]", raw_ln):
+                    repaired_ln = _normalize_russian_ocr_homoglyphs(f"{raw_ln} а")[:-2]
+                    if repaired_ln != raw_ln:
+                        line.text = repaired_ln
+                        line.repaired_text = repaired_ln
+                        line_changed = True
+            if line_changed:
+                group.text = clean_ocr_text(" ".join(item.text for item in group.lines))
         group.original_text = group.text
         if not ocr_models.source_is_english(group_lang or "en"):
             continue
@@ -4908,12 +5826,61 @@ def _repair_group_texts(groups):
 
 
 def _line_belongs_to_group(line, group):
-    gx, gy, gw, gh = group.box
-    lx, ly, lw, lh = line.box
+    if getattr(group, "lines", None) and _COMMENT_HANDLE_RE.match(str(getattr(line, "text", "") or "")):
+        return False
+    if getattr(group, "lines", None) and (
+        bool(region_taxonomy.looks_like_url(str(getattr(line, "text", "") or "")))
+        != bool(any(region_taxonomy.looks_like_url(str(getattr(item, "text", "") or "")) for item in group.lines))
+    ):
+        return False
+
+    dims_line = _polygon_edge_dims(line)
+    line_wide = dims_line is not None and dims_line[0] >= 80.0
+    line_ang = _line_angle_degrees(line)
+    group_wide_angles = [
+        _line_angle_degrees(item)
+        for item in group.lines
+        if (_polygon_edge_dims(item) or (0.0,))[0] >= 80.0
+    ]
+    group_ang = float(np.median(group_wide_angles)) if group_wide_angles else 0.0
+    if line_wide and group_wide_angles:
+        if (abs(line_ang) >= 5.0 or abs(group_ang) >= 5.0) and abs(line_ang - group_ang) > 6.5:
+            return False
+
+    if group_wide_angles:
+        tilt = group_ang if abs(group_ang) >= 5.0 else 0.0
+    else:
+        group_tilt = _group_tilt_angle_degrees(group)
+        tilt = group_tilt if abs(group_tilt) >= 5.0 else (line_ang if line_wide else 0.0)
+    tilted_frame = abs(tilt) >= 5.0
+
+    if tilted_frame:
+        theta = math.radians(tilt)
+        rot_group_bounds = [
+            _rotated_bounds_of_polygons([_line_poly_points(item)], theta)
+            for item in group.lines
+        ]
+        gu0 = min(b[0] for b in rot_group_bounds)
+        gv0 = min(b[1] for b in rot_group_bounds)
+        gu1 = max(b[2] for b in rot_group_bounds)
+        gv1 = max(b[3] for b in rot_group_bounds)
+        gx, gy, gw, gh = gu0, gv0, max(1.0, gu1 - gu0), max(1.0, gv1 - gv0)
+        lu0, lv0, lu1, lv1 = _rotated_bounds_of_polygons([_line_poly_points(line)], theta)
+        lx, ly, lw, lh_box = lu0, lv0, max(1.0, lu1 - lu0), max(1.0, lv1 - lv0)
+        lh = _line_true_height(line)
+        existing_heights = [_line_true_height(item) for item in group.lines if item.box[3] > 0]
+        existing_areas = [_line_true_area(item) for item in group.lines]
+        line_area = _line_true_area(line)
+    else:
+        gx, gy, gw, gh = group.box
+        lx, ly, lw, lh = line.box
+        lh_box = lh
+        existing_heights = [item.box[3] for item in group.lines if item.box[3] > 0]
+        existing_areas = [item.box[2] * item.box[3] for item in group.lines]
+        line_area = lw * lh
+
     group_bottom = gy + gh
     vertical_gap = ly - group_bottom
-    existing_heights = [item.box[3] for item in group.lines if item.box[3] > 0]
-    existing_areas = [item.box[2] * item.box[3] for item in group.lines]
     base_height = float(np.median(existing_heights)) if existing_heights else max(1, gh)
     base_area = float(np.median(existing_areas)) if existing_areas else max(1, gw * gh)
     line_letters = len(re.sub(r"[^\W\d_]", "", line.text or "", flags=re.UNICODE))
@@ -4949,9 +5916,15 @@ def _line_belongs_to_group(line, group):
         if max(lw, med_col_w) / max(1.0, min(lw, med_col_w)) > 2.6:
             return False
         column_w = max(lw, med_col_w)
-        gap_x = max(gx, lx) - min(gx + gw, lx + lw)
-        overlap_y = min(gy + gh, ly + lh) - max(gy, ly)
-        return gap_x <= 1.65 * column_w and overlap_y >= 0.25 * min(gh, lh)
+        # Compare real neighbouring columns. An entire group's bounding box
+        # can bridge two staggered balloons at their nearest corners.
+        for other in group.lines:
+            ox, oy, ow, oh = other.box
+            gap_x = max(ox, lx) - min(ox + ow, lx + lw)
+            overlap_y = min(oy + oh, ly + lh) - max(oy, ly)
+            if gap_x <= 1.65 * column_w and overlap_y >= 0.5 * min(oh, lh):
+                return True
+        return False
 
     # Sound lettering beside dialogue is drawn at least 2.5x its height
     # ("THUMP" 133 px against 45 px text in A Wimp's Tower ep. 33).
@@ -4959,7 +5932,7 @@ def _line_belongs_to_group(line, group):
         line_letters <= 6
         and (
             lh > base_height * 2.5
-            or lw * lh > base_area * 6.0
+            or line_area > base_area * 6.0
         )
     ):
         return False
@@ -4972,7 +5945,7 @@ def _line_belongs_to_group(line, group):
         all(len(re.sub(r"[^\W\d_]", "", item.text or "", flags=re.UNICODE)) <= 12 for item in group.lines)
         and (
             base_height > lh * 2.5
-            or (base_height > lh * 1.65 and base_area > lw * lh * 6.0)
+            or (base_height > lh * 1.65 and base_area > line_area * 6.0)
         )
     ):
         return False
@@ -4984,19 +5957,31 @@ def _line_belongs_to_group(line, group):
     # comparable and the gap only word-sized, so a larger sound effect or a
     # neighbouring balloon is not pulled in. A different enclosed container is
     # already vetoed above.
-    vertical_overlap = max(0, min(gy + gh, ly + lh) - max(gy, ly))
-    horizontal_gap = max(gx, lx) - min(gx + gw, lx + lw)
     height_ratio = min(lh, base_height) / max(1.0, max(lh, base_height))
     same_container = bool(
         line_region_id and group_region_ids and line_region_id in group_region_ids
     )
-    if (
-        same_container
-        and vertical_overlap >= 0.6 * min(gh, lh)
-        and height_ratio >= 0.6
-        and horizontal_gap <= 0.9 * base_height
-    ):
-        return True
+    tilted_unenclosed_pair = bool(tilted_frame and not line_region_id and not group_region_ids)
+    if (same_container and height_ratio >= 0.6) or (tilted_unenclosed_pair and height_ratio >= 0.7):
+        max_row_gap = (
+            0.9 * base_height
+            if same_container
+            else (0.75 * base_height if height_ratio >= 0.75 else 0.55 * base_height)
+        )
+        min_v_ov = 0.65 if (tilted_unenclosed_pair and height_ratio >= 0.75) else 0.6
+        for idx, other in enumerate(group.lines):
+            if tilted_frame:
+                ou0, ov0, ou1, ov1 = rot_group_bounds[idx]
+                ox, oy, ow, oh = ou0, ov0, max(1.0, ou1 - ou0), max(1.0, ov1 - ov0)
+            else:
+                ox, oy, ow, oh = other.box
+            row_v_overlap = max(0, min(oy + oh, ly + lh_box) - max(oy, ly))
+            row_h_gap = max(ox, lx) - min(ox + ow, lx + lw)
+            if (
+                row_v_overlap >= min_v_ov * min(oh, lh_box)
+                and row_h_gap <= max_row_gap
+            ):
+                return True
 
     if vertical_gap < -max(lh, avg_height) * 0.8:
         return False
@@ -5006,13 +5991,43 @@ def _line_belongs_to_group(line, group):
 
     overlap = max(0, min(gx + gw, lx + lw) - max(gx, lx))
     min_width = max(1, min(gw, lw))
-    center_distance = abs((gx + gw / 2) - (lx + lw / 2))
+    line_cx = lx + lw / 2.0
+    center_distance = abs((gx + gw / 2.0) - line_cx)
     max_center_distance = min(max(gw, lw) * 0.48, max(72, min_width * 1.35))
+
+    # Compound / figure-8 balloons (two joined lobes offset diagonally): a line in
+    # the second lobe can overlap the widest line of the first lobe by a corner,
+    # yet sits far off the first lobe's centre axis and has almost no horizontal
+    # overlap with the line immediately above it. Keep the two lobes separate.
+    if len(group.lines) >= 2:
+        if tilted_frame:
+            group_med_cx = float(np.median([0.5 * (b[0] + b[2]) for b in rot_group_bounds]))
+            bottom_b = max(rot_group_bounds, key=lambda b: b[3])
+            bx, bw = bottom_b[0], max(1.0, bottom_b[2] - bottom_b[0])
+        else:
+            group_med_cx = float(np.median([o.box[0] + o.box[2] / 2.0 for o in group.lines]))
+            bottom_line = max(group.lines, key=lambda o: o.box[1] + o.box[3])
+            bx, _, bw, _ = bottom_line.box
+        bottom_overlap = max(0, min(bx + bw, lx + lw) - max(bx, lx))
+        bottom_ratio = bottom_overlap / max(1, min(bw, lw))
+        if abs(line_cx - group_med_cx) > max(gw * 0.45, 65.0) and bottom_ratio < 0.15:
+            return False
 
     if overlap / min_width >= 0.28:
         return True
 
     if center_distance <= max_center_distance and vertical_gap <= max(12, avg_height):
+        return True
+
+    horizontal_gap = max(gx, lx) - min(gx + gw, lx + lw)
+    if (
+        not tilted_frame
+        and len(group.lines) == 1
+        and gw <= max(130, int(round(2.6 * avg_height)))
+        and 0 <= vertical_gap <= max(28.0, 0.85 * avg_height)
+        and height_ratio >= 0.70
+        and horizontal_gap <= max(18.0, 0.55 * avg_height)
+    ):
         return True
 
     return False
@@ -5272,7 +6287,10 @@ def _promote_glossary_sounds(groups):
         if (str(getattr(group, "background_type", "") or "") in {"white_balloon", "dark_balloon", "narration_box"}
                 or any((line.metadata or {}).get("visual_white_region_enclosed") for line in group.lines)):
             continue
-        words = re.findall(r"[A-Za-z]+", str(group.text or ""))
+        text_str = str(group.text or "")
+        if _NON_LATIN_SCRIPT_CHARS_RE.search(text_str):
+            continue
+        words = re.findall(r"[A-Za-z]+", text_str)
         if words and all(len(word) >= 2 and _lookup(word) is not None for word in words):
             _set_group_classification(
                 group, "sfx", "glossary_sound_outside_balloon", confidence=0.8,
@@ -5394,6 +6412,36 @@ def _boxes_cross_same_balloon(box_a, box_b) -> bool:
     )
 
 
+def _groups_contained_or_cross(group, other) -> bool:
+    ang_g = _group_tilt_angle_degrees(group)
+    ang_o = _group_tilt_angle_degrees(other)
+    has_tilt = abs(ang_g) >= 5.0 or abs(ang_o) >= 5.0
+    if not has_tilt:
+        return (
+            _box_overlap_fraction(group.box, other.box) >= 0.9
+            or _boxes_cross_same_balloon(group.box, other.box)
+        )
+    if (
+        any(_COMMENT_HANDLE_RE.match(str(getattr(ln, "text", "") or "")) for ln in (group.lines or ()))
+        or any(_COMMENT_HANDLE_RE.match(str(getattr(ln, "text", "") or "")) for ln in (other.lines or ()))
+    ):
+        return False
+    if abs(ang_g - ang_o) > 6.5 and (
+        any((_polygon_edge_dims(ln) or (0.0,))[0] >= 80.0 for ln in (group.lines or ()))
+        and any((_polygon_edge_dims(ln) or (0.0,))[0] >= 80.0 for ln in (other.lines or ()))
+    ):
+        return False
+    theta = math.radians(ang_o if abs(ang_o) >= 5.0 else ang_g)
+    gu0, gv0, gu1, gv1 = _rotated_bounds_of_polygons([_line_poly_points(ln) for ln in group.lines], theta)
+    ou0, ov0, ou1, ov1 = _rotated_bounds_of_polygons([_line_poly_points(ln) for ln in other.lines], theta)
+    g_box_r = (gu0, gv0, max(1.0, gu1 - gu0), max(1.0, gv1 - gv0))
+    o_box_r = (ou0, ov0, max(1.0, ou1 - ou0), max(1.0, ov1 - ov0))
+    return (
+        _box_overlap_fraction(g_box_r, o_box_r) >= 0.9
+        or _boxes_cross_same_balloon(g_box_r, o_box_r)
+    )
+
+
 def _merge_contained_groups(groups):
     """Fold a group whose box lies inside another group's box into that group.
 
@@ -5404,10 +6452,14 @@ def _merge_contained_groups(groups):
     """
     merged = []
     for group in sorted(groups, key=lambda g: -(g.box[2] * g.box[3])):
+        group_is_url = region_taxonomy.looks_like_url(group.text)
         host = next(
-            (other for other in merged
-             if _box_overlap_fraction(group.box, other.box) >= 0.9
-             or _boxes_cross_same_balloon(group.box, other.box)),
+            (
+                other
+                for other in merged
+                if region_taxonomy.looks_like_url(other.text) == group_is_url
+                and _groups_contained_or_cross(group, other)
+            ),
             None,
         )
         if host is None:
@@ -5699,8 +6751,14 @@ def _classify_groups(groups, image_bgr, page_index=None):
         # characters of such a script are written prose; a short repeat stays a sound.
         script_chars = _NON_LATIN_SCRIPT.findall(str(group.text or ""))
         # Inside a balloon even a one-syllable "허...?" (huh?) is speech.
-        if ((len(set(script_chars)) >= 3 or (balloon_like and script_chars))
-                and group.classification in {"sfx", "unknown", "decorative"}):
+        if (
+            (
+                len(set(script_chars)) >= 3
+                or (balloon_like and script_chars)
+                or (len(set(script_chars)) >= 2 and bool(re.search(r"[?!]", str(group.text or ""))) and not is_known_sfx)
+            )
+            and group.classification in {"sfx", "unknown", "decorative"}
+        ):
             group.classification = "speech" if balloon_like else "narration"
             group.classification_reason = "non_latin_script_prose"
 
@@ -5751,7 +6809,7 @@ def _classify_groups(groups, image_bgr, page_index=None):
                     "conflict_resolved": "weak_double_character_repeat",
                 },
             )
-        elif group.classification == "narration" and repeated_short_shape:
+        elif group.classification == "narration" and repeated_short_shape and len(set(script_chars)) < 4:
             # A "narration" whose entire content is one short token repeated
             # (e.g. footsteps "STEP STEP") is a sound effect lettered on the art
             # that a stylized bright region (or floor edges read as a box) was
@@ -5972,6 +7030,10 @@ def _refine_classification_with_background(group):
         "WHO",
     }
     lacks_dialogue_markers = not any(word in dialogue_markers for word in words)
+    has_non_latin_prose = (
+        _has_non_english_prose_evidence(group.text)
+        or len(re.findall(r"[\u0400-\u04ff]{2,}", str(group.text or ""))) >= 2
+    )
     short_embedded_label = (
         group.background_type in {"speed_lines", "textured_art"}
         and 4 <= len(words) <= 8
@@ -5979,6 +7041,7 @@ def _refine_classification_with_background(group):
         and len(group.lines) <= 4
         and group_area_ratio <= 0.05
         and lacks_dialogue_markers
+        and not has_non_latin_prose
         and not re.search(r"[!?]", group.text)
         and not (
             metrics.get("open_white_narration")
@@ -6003,6 +7066,7 @@ def _refine_classification_with_background(group):
     small_embedded_interface_text = (
         small_embedded_interface_text
         and group_area_ratio <= 0.05
+        and not has_non_latin_prose
     )
     if small_embedded_interface_text:
         group.classification = "decorative"
@@ -6014,6 +7078,7 @@ def _refine_classification_with_background(group):
         group.background_type == "textured_art"
         and 2 <= len(words) <= 8
         and group_area_ratio <= 0.05
+        and not has_non_latin_prose
         and bool(re.search(r"\d", group.text))
         and "(" in group.text
         and ")" in group.text
@@ -6460,6 +7525,7 @@ def _apply_disabled_sfx_policy(group):
             group.classification in {"speech", "narration", "thought"}
             and str(getattr(group, "background_type", "") or "").lower() != "dark_balloon"
             and len(getattr(group, "lines", None) or ()) <= 2
+            and not _COMMENT_HANDLE_RE.match(str(group.text or ""))
             and _is_short_expressive_sfx_text(
                 group.text, protected_names=getattr(group, "detected_proper_names", None) or ()
             )
@@ -6819,9 +7885,24 @@ def score_group_ocr_quality(group):
     # The heuristics below are English-only; on CJK/Hangul/Cyrillic/Arabic every letter
     # would read as an OCR artifact and the region would be retried, then blocked.
     letters = [char for char in text if char.isalpha()]
-    if (letters and _NON_LATIN_SCRIPT.search(text)
-            and sum(not ("A" <= char.upper() <= "Z") for char in letters) * 2 >= len(letters)):
-        return (0.8 if group.cleanup_lines else 0.9), ["non_latin_script"]
+    if letters and _NON_LATIN_SCRIPT.search(text):
+        non_ascii_half = sum(not ("A" <= char.upper() <= "Z") for char in letters) * 2 >= len(letters)
+        stripped_handle = re.sub(r"^\s*(?:\*{2,}|@)[^\s|]+(?:\s*\|\s*[^\s]+)?\s*", "", text)
+        rem_letters = [char for char in stripped_handle if char.isalpha()]
+        rem_non_ascii_half = (
+            bool(rem_letters)
+            and sum(not ("A" <= char.upper() <= "Z") for char in rem_letters) * 2 >= len(rem_letters)
+        )
+        non_latin_lang = str(_effective_ocr_lang(group) or "").strip().casefold() in {
+            "ru", "rus", "russian", "russo", "cyrillic",
+            "ko", "kor", "korean",
+            "ja", "jpn", "japanese",
+            "zh", "ch", "chinese",
+            "ar", "arabic",
+        }
+        multi_non_latin = sum(bool(_NON_LATIN_SCRIPT.search(char)) for char in letters) >= 2
+        if non_ascii_half or rem_non_ascii_half or (non_latin_lang and multi_non_latin):
+            return (0.8 if group.cleanup_lines else 0.9), ["non_latin_script"]
 
     # Non-English Latin languages (Spanish, French): accents, ¿/¡, French elisions
     # ("L'", "D'", "C'", "QU'") and Romance short words ("DE", "EL", "LA", "LE", "YA")
@@ -7494,11 +8575,20 @@ def _source_recovery_boundaries(lines):
 
 
 def _source_recovery_normalized(text):
-    return source_completeness.compact(clean_ocr_text(text))
+    cleaned = clean_ocr_text(text)
+    if _NON_LATIN_SCRIPT.search(cleaned):
+        folded = unicodedata.normalize("NFKC", cleaned).upper()
+        return "".join(char for char in folded if char.isalpha())
+    return source_completeness.compact(cleaned)
 
 
 def _source_recovery_word_signature(text):
-    return "|".join(source_completeness.fold_tokens(clean_ocr_text(text)))
+    cleaned = clean_ocr_text(text)
+    if _NON_LATIN_SCRIPT.search(cleaned):
+        folded = unicodedata.normalize("NFKC", cleaned).upper()
+        tokens = re.findall(r"[^\W\d_']+", folded, flags=re.UNICODE)
+        return "|".join(tokens)
+    return "|".join(source_completeness.fold_tokens(cleaned))
 
 
 def rapidocr_source_recovery_variants(crop):
@@ -8409,10 +9499,17 @@ def enforce_rapidocr_quality_gate(groups, page_index=None):
             recovery.get("trusted") is False
             and str(recovery.get("reason") or "") == "material_variant_disagreement"
         ):
+            eff_lang = _effective_ocr_lang(group)
+            dialogue_words = _ordinary_dialogue_words(
+                split_glued_source_words(group.text, ocr_lang=eff_lang)
+            )
+            non_latin_words = re.findall(r"[\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]{2,}", str(group.text or ""))
+            word_count = max(len(dialogue_words), len(non_latin_words))
+            conf = float(getattr(group, "confidence", 0.0) or 0.0)
             if (
-                group.classification in {"speech", "narration"}
-                and float(getattr(group, "confidence", 0.0) or 0.0) >= 0.72
-                and len(_ordinary_dialogue_words(split_glued_source_words(group.text, ocr_lang=_effective_ocr_lang(group)))) >= 4
+                (group.classification in {"speech", "narration"}
+                 or (group.classification == "unknown" and _group_has_enclosed_container(group)))
+                and conf >= 0.72 and word_count >= 4  # non-Latin words count as words
             ):
                 group.manual_review_required = True
                 group.quality_evidence = {
@@ -9086,12 +10183,21 @@ def _split_groups_at_sentence_boundaries(groups):
         split_after = []
         for index, (current, following) in enumerate(zip(lines, lines[1:])):
             vertical_gap = following.box[1] - (current.box[1] + current.box[3])
-            sentence_ended = bool(re.search(r"[.!?…]{1,}\s*$", current.text or ""))
-            next_has_content = len(re.sub(r"[^A-Za-z]", "", following.text or "")) >= 2
+            cur_text = current.text or ""
+            fol_text = following.text or ""
+            sentence_ended = bool(
+                re.search(r"[.!?…]{1,}\s*$", cur_text)
+                or region_taxonomy.looks_like_url(cur_text)
+            )
+            next_has_content = len(_letters(fol_text)) >= 2
+            is_section_header = bool(
+                re.fullmatch(r"\s*(?:[A-Za-z]\.){2,}\s*\d+\s*", fol_text)
+            )
+            min_gap = 6 if is_section_header else max(6, median_height * 0.35)
             if (
                 sentence_ended
                 and next_has_content
-                and vertical_gap >= max(6, median_height * 0.35)
+                and vertical_gap >= min_gap
             ):
                 split_after.append(index + 1)
 
@@ -9290,10 +10396,15 @@ def _assign_visual_white_regions(image_bgr, lines):
         region_box_area_ratio = (
             region_width * region_height
         ) / max(1, image_width * image_height)
+        region_rectangularity = region_area / max(1, region_width * region_height)
         # This supplements contour detection only for compact containers.
         # Large white components remain under the existing narration rules.
+        # Spindly white halos/outlines around lettering on colored art have low
+        # rectangularity and low coverage and must not masquerade as balloons.
         enclosed = bool(
             touches_edge == 0
+            and coverage >= 0.35
+            and region_rectangularity >= 0.35
             and region_width >= max(box_width + 8, box_width * 1.15)
             and region_height >= max(box_height + 10, box_height * 1.35)
             and region_box_area_ratio <= 0.18
@@ -9752,9 +10863,21 @@ def apply_speech_container_reocr(original_bgr, raw_lines, ocr_lang, page_index=N
     from komyst.ocr import ocr_models
 
     lines, records = _apply_speech_container_reocr_core(original_bgr, raw_lines, ocr_lang, page_index)
-    if (original_bgr is not None and getattr(original_bgr, "size", 0) and lines
-            and config.OCR_REGION_SELECTIVE_FALLBACK and config.OCR_MASKED_REDISCOVERY):
+    if (
+        original_bgr is not None
+        and getattr(original_bgr, "size", 0)
+        and lines
+        and config.OCR_REGION_SELECTIVE_FALLBACK
+        and config.OCR_MASKED_REDISCOVERY
+        and ocr_models.source_is_english(ocr_lang)
+        and original_bgr.shape[0] <= 1536
+    ):
         lines, record = _masked_page_rediscovery(original_bgr, lines, ocr_lang, page_index)
+        if record:
+            records.append(record)
+    if (original_bgr is not None and getattr(original_bgr, "size", 0) and lines
+            and config.OCR_REGION_SELECTIVE_FALLBACK and config.OCR_RECOVER_ADJACENT_ROWS):
+        lines, record = _recover_adjacent_unread_rows(original_bgr, lines, ocr_lang, page_index)
         if record:
             records.append(record)
     if not ocr_models.source_is_english(ocr_lang):
@@ -9767,11 +10890,6 @@ def apply_speech_container_reocr(original_bgr, raw_lines, ocr_lang, page_index=N
     if (original_bgr is not None and getattr(original_bgr, "size", 0) and lines
             and config.OCR_REGION_SELECTIVE_FALLBACK and config.OCR_EXTEND_CLIPPED_EDGE_GLYPHS):
         lines, record = _extend_lines_to_edge_glyphs(original_bgr, lines, ocr_lang, page_index)
-        if record:
-            records.append(record)
-    if (original_bgr is not None and getattr(original_bgr, "size", 0) and lines
-            and config.OCR_REGION_SELECTIVE_FALLBACK and config.OCR_RECOVER_ADJACENT_ROWS):
-        lines, record = _recover_adjacent_unread_rows(original_bgr, lines, ocr_lang, page_index)
         if record:
             records.append(record)
     return lines, records
@@ -10948,7 +12066,7 @@ def _associate_ignored_cleanup_lines(groups, candidates, image_shape, page_index
 def _cleanup_lines_for_group(group):
     result = []
     seen = set()
-    for line in list(group.lines) + list(group.cleanup_lines):
+    for line in list(getattr(group, "lines", None) or []) + list(getattr(group, "cleanup_lines", None) or []):
         key = id(line)
         if key in seen:
             continue
@@ -11486,6 +12604,49 @@ def _required_name_span_is_hard_authority(span):
     return True
 
 
+_QUOTED_PHRASE_RE = re.compile(r'"([^"\r\n]+)"|“([^”\r\n]+)”|«([^»\r\n]+)»')
+
+
+def _preserved_quoted_token_indices(source_text, translated_text, translated_infos):
+    """Token indices in ``translated_infos`` belonging to a quoted phrase preserved verbatim.
+
+    When a non-English (or mixed) sentence quotes an English title verbatim on both sides
+    (e.g. ``«You Raise Me Up»`` -> ``“You Raise Me Up”``), those quoted tokens are intentional
+    preserved titles/quotes rather than untranslated residual language. An entire balloon
+    consisting solely of a quote is NOT exempted so untranslated quoted dialogue still fails.
+    """
+    src = str(source_text or "")
+    dst = str(translated_text or "")
+    if not src or not dst or not translated_infos:
+        return set()
+    src_quoted = set()
+    for match in _QUOTED_PHRASE_RE.finditer(src):
+        inner = next((g for g in match.groups() if g is not None), "")
+        norm = re.sub(r"\s+", " ", inner.strip()).upper()
+        if norm:
+            src_quoted.add(norm)
+    if not src_quoted:
+        return set()
+    non_quoted_src = _QUOTED_PHRASE_RE.sub(" ", src)
+    non_quoted_letters = sum(1 for ch in non_quoted_src if ch.isalpha())
+    if non_quoted_letters < 3:
+        return set()
+    matched_dst_spans = []
+    for match in _QUOTED_PHRASE_RE.finditer(dst):
+        inner = next((g for g in match.groups() if g is not None), "")
+        norm = re.sub(r"\s+", " ", inner.strip()).upper()
+        if norm and norm in src_quoted:
+            matched_dst_spans.append(match.span())
+    if not matched_dst_spans:
+        return set()
+    return {
+        index
+        for index, info in enumerate(translated_infos)
+        if info.get("quoted")
+        and any(start <= info["start"] and info["end"] <= end for start, end in matched_dst_spans)
+    }
+
+
 def validate_translation_text(
     source_text,
     translation,
@@ -11526,6 +12687,7 @@ def validate_translation_text(
             if token in source_tokens
             and token not in translated_tokens
             and re.sub(r"'(?:S|LL|D|VE|RE|M)$", "", token) not in translated_tokens
+            and not (len(token) >= 5 and token.endswith("S") and token[:-1] in translated_tokens)
             and (
                 # A word of the full English dictionary ("legate") that merely sits where a name
                 # could be (after a title) is not authority: all-caps lettering has no
@@ -11594,9 +12756,14 @@ def validate_translation_text(
             )
         ):
             return False, "candidate_equals_source"
+    preserved_quoted_indices = _preserved_quoted_token_indices(
+        source_text, translated, translated_infos
+    )
     forbidden = []
     for index, token in enumerate(translated_tokens):
         if token in {"A", "O", "E", "DO", "DA", "DOS", "DAS"}:
+            continue
+        if index in preserved_quoted_indices:
             continue
         if (
             token in COMMON_ENGLISH_WORDS
@@ -11610,7 +12777,8 @@ def validate_translation_text(
     current_run = 0
     for index, token in enumerate(translated_tokens):
         if (
-            token in COMMON_ENGLISH_WORDS
+            index not in preserved_quoted_indices
+            and token in COMMON_ENGLISH_WORDS
             and token not in {"A", "I", "O", "E"}
             and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
             and not _is_portuguese_folded_token(translated_infos, index)
@@ -11630,7 +12798,8 @@ def validate_translation_text(
     preserved_english_phrase_tokens = [
         token
         for index, token in enumerate(translated_tokens)
-        if token in source_tokens
+        if index not in preserved_quoted_indices
+        and token in source_tokens
         and token in SOURCE_PRESERVED_ENGLISH_PHRASE_WORDS
         and token not in allowed_names
         and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
@@ -11679,12 +12848,15 @@ def validate_translation_text(
             "residual_spanish_token:" + ",".join(residual_spanish_tokens[:6]),
         )
 
+    source_is_non_latin = bool(_NON_LATIN_SCRIPT_CHARS_RE.search(str(source_text or "")))
     residual_english_tokens = [
         token
         for index, token in enumerate(translated_tokens)
-        if token not in {"A", "O", "E", "I"}
+        if index not in preserved_quoted_indices
+        and token not in {"A", "O", "E", "I"}
         and token not in allowed_names
         and token not in PORTUGUESE_MARKERS
+        and not (source_is_non_latin and len(token) <= 2 and token not in source_tokens)
         and _is_english_residual_candidate(
             translated_infos,
             index,
@@ -11709,14 +12881,34 @@ def validate_translation_text(
                 "untranslated_single_english_token:" + residual_unique[0],
             )
 
+    source_hyphenated_compounds = {
+        m.group(0).upper()
+        for m in re.finditer(r"[A-Za-z]{2,}(?:-[A-Za-z]{2,})+", _ascii_fold(source_text))
+    }
+
+    def _in_preserved_hyphenated_compound(infos, idx):
+        info = infos[idx]
+        tok = info["token"]
+        if idx > 0 and info.get("left_hyphen"):
+            cand = f"{infos[idx - 1]['token']}-{tok}"
+            if cand in source_hyphenated_compounds:
+                return True
+        if idx + 1 < len(infos) and info.get("right_hyphen"):
+            cand = f"{tok}-{infos[idx + 1]['token']}"
+            if cand in source_hyphenated_compounds:
+                return True
+        return False
+
     residual_inflected_english = sorted(
         {
             token
             for index, token in enumerate(translated_tokens)
-            if token in source_tokens
+            if index not in preserved_quoted_indices
+            and token in source_tokens
             and token not in allowed_names
             and token not in PORTUGUESE_MARKERS
             and not _is_token_inside_hyphenated_entity_fragment(translated_infos, index)
+            and not _in_preserved_hyphenated_compound(translated_infos, index)
             and not _is_portuguese_folded_token(translated_infos, index)
             and _looks_like_inflected_english_token(token)
         }
@@ -12928,24 +14120,69 @@ def _source_text_alignment(group):
 
     Needs two or more lines of visibly different width: equal-width lines are aligned
     every way at once, so they stay centred (the renderer's long-standing default).
+    Also accounts for gently tilted UI cards/screens where left/right edges drift
+    linearly with y while remaining flush relative to the card margin.
     """
     lines = list(getattr(group, "lines", None) or [])
+    inherited = getattr(group, "inherited_alignment", None)
+    fallback = inherited if inherited in {"left", "right"} else "center"
     if len(lines) < 2:
-        return "center"
-    lefts = np.array([ln.box[0] for ln in lines], dtype=np.float32)
-    widths = np.array([max(1, ln.box[2]) for ln in lines], dtype=np.float32)
-    rights = lefts + widths
-    centers = lefts + widths / 2
+        return fallback
+    tilt = _group_tilt_angle_degrees(group)
+    if abs(tilt) >= 5.0:
+        theta = math.radians(tilt)
+        rot_bounds = [_rotated_bounds_of_polygons([_line_poly_points(ln)], theta) for ln in lines]
+        lefts = np.array([b[0] for b in rot_bounds], dtype=np.float32)
+        rights = np.array([b[2] for b in rot_bounds], dtype=np.float32)
+        widths = np.maximum(1.0, rights - lefts)
+        centers = 0.5 * (lefts + rights)
+        ys = np.array([0.5 * (b[1] + b[3]) for b in rot_bounds], dtype=np.float32)
+    else:
+        lefts = np.array([ln.box[0] for ln in lines], dtype=np.float32)
+        widths = np.array([max(1, ln.box[2]) for ln in lines], dtype=np.float32)
+        rights = lefts + widths
+        centers = lefts + widths / 2.0
+        ys = np.array([ln.box[1] + ln.box[3] / 2.0 for ln in lines], dtype=np.float32)
     med_w = float(np.median(widths))
-    spread = {"left": float(np.std(lefts)), "right": float(np.std(rights)), "center": float(np.std(centers))}
+    spread = {
+        "left": float(np.std(lefts)),
+        "right": float(np.std(rights)),
+        "center": float(np.std(centers)),
+    }
     best = min(spread, key=spread.get)
     # A flush edge sits within a few pixels while the centres wander: lines of equal width
-    # are flush every way at once, so there the centre (the default) wins.
-    if best == "center" or spread[best] > 0.08 * med_w:
-        return "center"
-    if spread["center"] < max(3.0, 2.5 * spread[best]):
-        return "center"
-    return best
+    # are flush every way at once, so there the centre (or inherited column align) wins.
+    if best != "center":
+        if spread[best] <= 0.08 * med_w and spread["center"] >= max(3.0, 2.5 * spread[best]):
+            return best
+        # Slightly tilted cards (2+ lines): edge drifts by a few pixels with tilt
+        # while the shorter line's centre shifts much further.
+        if (
+            spread[best] <= 0.10 * med_w
+            and spread["center"] >= max(10.0, 1.8 * spread[best])
+            and (float(np.max(widths)) - float(np.min(widths))) >= 0.28 * float(np.max(widths))
+        ):
+            return best
+    # 3+ lines on a tilted card: check linear-fit residuals against y so a tilted
+    # left/right margin is still recognized as flush.
+    if len(lines) >= 3:
+        if float(np.ptp(ys)) >= 12.0:
+            def _line_res(vals):
+                slope, intercept = np.polyfit(ys, vals, 1)
+                return float(np.std(vals - (slope * ys + intercept)))
+            lin_spread = {
+                "left": _line_res(lefts),
+                "right": _line_res(rights),
+                "center": _line_res(centers),
+            }
+            lin_best = min(lin_spread, key=lin_spread.get)
+            if (
+                lin_best != "center"
+                and lin_spread[lin_best] <= 0.06 * med_w
+                and lin_spread["center"] >= max(8.0, 2.5 * lin_spread[lin_best])
+            ):
+                return lin_best
+    return fallback
 
 
 def _external_narration_evidence(group, image_bgr, words, reading_phrase, page_index=None):
@@ -13202,20 +14439,28 @@ def _edge_continuity_fidelity_findings(cleaned_bgr, original_bgr, cleanup_mask, 
     background_type = str(getattr(group, "background_type", "") or "")
     if background_type not in {"textured_art", "sfx_area"}:
         return {"art_fidelity_uncertain": False, "edge_continuity": {"background_type": background_type}}
-    mask = (np.asarray(cleanup_mask) > 0)
+    roi = _mask_roi(cleanup_mask, 24)
+    if roi is None:
+        return {"art_fidelity_uncertain": False, "edge_continuity": {"mask_px": 0}}
+    ys_sl, xs_sl = roi
+    mask = (np.asarray(cleanup_mask)[ys_sl, xs_sl] > 0)
     mask_px = int(np.count_nonzero(mask))
     if mask_px < 1500:
         return {"art_fidelity_uncertain": False, "edge_continuity": {"mask_px": mask_px}}
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
-    dilated = cv2.dilate(mask.astype(np.uint8), kernel) > 0
+    dilated = cv2.dilate(mask.view(np.uint8), kernel) > 0
     ring = dilated & ~mask
     ring_px = int(np.count_nonzero(ring))
     if ring_px < 2000:
         return {"art_fidelity_uncertain": False, "edge_continuity": {"ring_px": ring_px}}
-    ring_source = np.asarray(original_bgr) if original_bgr is not None else np.asarray(cleaned_bgr)
+    ring_source = (
+        np.asarray(original_bgr)[ys_sl, xs_sl]
+        if original_bgr is not None
+        else np.asarray(cleaned_bgr)[ys_sl, xs_sl]
+    )
     gray_ring = cv2.cvtColor(ring_source, cv2.COLOR_BGR2GRAY)
     edges_ring = cv2.Canny(gray_ring, 60, 160) > 0
-    gray_inner = cv2.cvtColor(np.asarray(cleaned_bgr), cv2.COLOR_BGR2GRAY)
+    gray_inner = cv2.cvtColor(np.asarray(cleaned_bgr)[ys_sl, xs_sl], cv2.COLOR_BGR2GRAY)
     edges_inner = cv2.Canny(gray_inner, 60, 160) > 0
     ring_density = float(np.count_nonzero(edges_ring & ring)) / ring_px
     inner_density = float(np.count_nonzero(edges_inner & mask)) / mask_px
@@ -13350,7 +14595,18 @@ def _lama_composite_leak_px(base_bgr, composite_bgr, mask) -> int:
     composite = np.asarray(composite_bgr)
     if base.shape != composite.shape:
         return 10**9
-    mask_bool = np.asarray(mask) > 0
+    raw_mask = np.asarray(mask)
+    y0, y1, x0, x1 = _mask_bbox_bounds(raw_mask, pad=2)
+    if y1 > y0 and x1 > x0 and (
+        np.array_equal(base[:y0], composite[:y0])
+        and np.array_equal(base[y1:], composite[y1:])
+        and np.array_equal(base[y0:y1, :x0], composite[y0:y1, :x0])
+        and np.array_equal(base[y0:y1, x1:], composite[y0:y1, x1:])
+    ):
+        outside_roi = raw_mask[y0:y1, x0:x1] == 0
+        changed_roi = np.any(base[y0:y1, x0:x1] != composite[y0:y1, x0:x1], axis=2) & outside_roi
+        return int(np.count_nonzero(changed_roi))
+    mask_bool = raw_mask > 0
     outside = ~mask_bool
     changed = np.any(base != composite, axis=2) & outside
     return int(np.count_nonzero(changed))
@@ -13359,15 +14615,16 @@ def _lama_composite_leak_px(base_bgr, composite_bgr, mask) -> int:
 def _mask_bbox_bounds(mask, pad: int = 0) -> tuple[int, int, int, int]:
     arr = np.asarray(mask)
     h, w = arr.shape[:2]
-    row_any = np.any(arr > 0, axis=1)
-    if not np.any(row_any):
+    if arr.dtype == np.uint8:
+        u8 = arr
+    elif arr.dtype == np.bool_:
+        u8 = arr.view(np.uint8)
+    else:
+        u8 = (arr > 0).astype(np.uint8)
+    bx, by, bw, bh = cv2.boundingRect(u8)
+    if bw <= 0 or bh <= 0:
         return 0, 0, 0, 0
-    ys = np.flatnonzero(row_any)
-    y0, y1 = max(0, int(ys[0]) - pad), min(h, int(ys[-1]) + pad + 1)
-    col_any = np.any(arr[y0:y1] > 0, axis=0)
-    xs = np.flatnonzero(col_any)
-    x0, x1 = max(0, int(xs[0]) - pad), min(w, int(xs[-1]) + pad + 1)
-    return y0, y1, x0, x1
+    return max(0, by - pad), min(h, by + bh + pad), max(0, bx - pad), min(w, bx + bw + pad)
 
 
 def _inpaint_change_metrics(before_bgr, after_bgr, mask) -> dict:
@@ -13414,15 +14671,28 @@ def _long_stroke_halo_barrier(original_bgr, group, base_mask):
     a dark container has no such stroke, so nothing is protected there. The base mask
     is never reduced: pixels it already owns stay owned.
     """
-    if original_bgr is None or base_mask is None or not np.any(base_mask):
+    if original_bgr is None or base_mask is None:
         return None
-    border = _balloon_border_mask(original_bgr, _cleanup_lines_for_group(group))
+    base_arr = np.asarray(base_mask)
+    if original_bgr.shape[:2] != base_arr.shape[:2]:
+        return None
+    lines = _cleanup_lines_for_group(group)
+    if not lines:
+        return None
+    heights = [
+        min(int(line.box[2]), int(line.box[3])) if _vertical_cjk_line(line) else int(line.box[3])
+        for line in lines if line.box[3] > 0 and line.box[2] > 0
+    ]
+    glyph = float(np.median(heights)) if heights else 20.0
+    pad = max(64, int(round(4.0 * glyph)))
+    y0, y1, x0, x1 = _mask_bbox_bounds(base_arr, pad=pad)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    border = _balloon_border_mask(original_bgr[y0:y1, x0:x1], lines)
     if border is None:
         return None
     gray, long_strokes = border
-    if gray.shape != np.asarray(base_mask).shape[:2]:
-        return None
-    owned = np.asarray(base_mask) > 0
+    owned = base_arr[y0:y1, x0:x1] > 0
     owned_u8 = owned.astype(np.uint8)
     near = cv2.dilate(owned_u8, np.ones((11, 11), np.uint8)) > 0
     far = cv2.dilate(owned_u8, np.ones((27, 27), np.uint8)) > 0
@@ -13436,7 +14706,12 @@ def _long_stroke_halo_barrier(original_bgr, group, base_mask):
     # Only pixels as dark as the ink itself are structure. A lighter pixel on a stroke
     # is the glyph's own anti-alias fringe, which the halo exists to cover.
     full_ink = gray <= float(low) + 0.25 * (background - float(low))
-    return long_strokes & full_ink & ~owned
+    local_barrier = long_strokes & full_ink & ~owned
+    if not np.any(local_barrier):
+        return np.zeros(base_arr.shape[:2], dtype=bool)
+    out = np.zeros(base_arr.shape[:2], dtype=bool)
+    out[y0:y1, x0:x1] = local_barrier
+    return out
 
 
 def _refine_lettering_mask(cleanup_mask, group, mask_metrics, halo_barrier=None):
@@ -13787,7 +15062,7 @@ def _build_text_mask(image_shape, groups, padding=None):
         for line in _cleanup_lines_for_group(group):
             line_mask = np.zeros(image_shape[:2], dtype=np.uint8)
             cv2.fillPoly(line_mask, [np.asarray(line.polygon, dtype=np.int32)], 255)
-            line_padding = _mask_padding(line.box) if padding is None else max(0, int(padding))
+            line_padding = _mask_padding(line.box, line=line) if padding is None else max(0, int(padding))
             if line_padding > 0:
                 kernel = np.ones((line_padding * 2 + 1, line_padding * 2 + 1), np.uint8)
                 line_mask = cv2.dilate(line_mask, kernel, iterations=1)
@@ -13806,8 +15081,8 @@ def _expand_poly(poly, image_shape, padding=3):
     return np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
 
 
-def _mask_padding(box):
-    _, _, _, h = box
+def _mask_padding(box, line=None):
+    h = _line_true_height(line) if line is not None else box[3]
     return max(1, min(config.MAX_MASK_EXPANSION, config.TEXT_MASK_PADDING, int(h * 0.16)))
 
 
@@ -13849,7 +15124,7 @@ def _group_stroke_band(gray, mask_all, lines, max_width=14):
     empty = np.zeros(mask_all.shape, dtype=bool)
     if not lines or not np.any(mask_all):
         return empty, 0
-    height, width = gray.shape
+    height, width = gray.shape[:2]
     line_h = max(int(line.box[3]) for line in lines)
     gx1 = min(int(line.box[0]) for line in lines)
     gy1 = min(int(line.box[1]) for line in lines)
@@ -13858,7 +15133,11 @@ def _group_stroke_band(gray, mask_all, lines, max_width=14):
     reach = max_width + 12
     wx1, wy1 = max(0, gx1 - reach), max(0, gy1 - reach)
     wx2, wy2 = min(width, gx2 + reach), min(height, gy2 + reach)
-    roi = gray[wy1:wy2, wx1:wx2].astype(np.float32)
+    roi_slice = gray[wy1:wy2, wx1:wx2]
+    if roi_slice.ndim == 3:
+        roi = cv2.cvtColor(roi_slice, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    else:
+        roi = roi_slice.astype(np.float32)
     glyphs = mask_all[wy1:wy2, wx1:wx2]
     own = np.zeros(roi.shape, dtype=bool)
     own[max(0, gy1 - wy1):gy2 - wy1, max(0, gx1 - wx1):gx2 - wx1] = True
@@ -13945,6 +15224,70 @@ def _group_stroke_band(gray, mask_all, lines, max_width=14):
     return out, int(width_px)
 
 
+def _extend_white_outlined_lettering_mask(original_bgr, cleanup_mask, group):
+    """Complete white-outline components clipped by an OCR box on white-outlined dark text.
+
+    When an OCR box stops slightly short of a long vertical/horizontal stroke (e.g. a
+    prolonged sound mark or descender), the thick white outline is sliced cleanly at the
+    box edge, leaving an unmasked bright stub that causes boundary-conflict false
+    positives and ghosting. Only components already intersecting ``cleanup_mask``, fully
+    interior to a bounded padded ROI (never touching the ROI border, so white backdrops
+    cannot flood), and belonging to proven white-outlined dark lettering are completed.
+    """
+    mask = (np.asarray(cleanup_mask) > 0)
+    lines = _cleanup_lines_for_group(group)
+    if original_bgr is None or not np.any(mask) or not lines:
+        return cleanup_mask, 0
+    height, width = mask.shape[:2]
+    gx1 = min(int(l.box[0]) for l in lines)
+    gy1 = min(int(l.box[1]) for l in lines)
+    gx2 = max(int(l.box[0] + l.box[2]) for l in lines)
+    gy2 = max(int(l.box[1] + l.box[3]) for l in lines)
+    minor_dim = float(np.median([max(1, min(int(l.box[2]), int(l.box[3]))) for l in lines]))
+    pad = max(24, min(64, int(round(0.65 * minor_dim))))
+    x1, y1 = max(0, gx1 - pad), max(0, gy1 - pad)
+    x2, y2 = min(width, gx2 + pad), min(height, gy2 + pad)
+    if x2 - x1 < 12 or y2 - y1 < 12:
+        return cleanup_mask, 0
+    roi_bgr = original_bgr[y1:y2, x1:x2]
+    outlined = _white_outlined_dark_ink(roi_bgr)
+    if outlined is None:
+        return cleanup_mask, 0
+    white_outline, _ = outlined
+    white_u8 = white_outline.astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(white_u8, connectivity=8)
+    if count <= 1:
+        return cleanup_mask, 0
+    edge = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])).tolist())
+    roi_mask = mask[y1:y2, x1:x2]
+    group_area = max(1, (gx2 - gx1) * (gy2 - gy1))
+    added_roi = np.zeros(roi_mask.shape, dtype=bool)
+    for label in range(1, count):
+        if label in edge:
+            continue
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area > int(2.2 * group_area):
+            continue
+        comp = labels == label
+        if int(np.count_nonzero(comp & roi_mask)) >= 20:
+            added_roi |= comp & ~roi_mask
+    if not np.any(added_roi):
+        return cleanup_mask, 0
+    # Include the 1 px anti-aliased fringe of the newly completed white outline.
+    added_roi = (cv2.dilate(added_roi.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~roi_mask
+    for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+        rx0, ry0 = max(0, int(nx) - 3 - x1), max(0, int(ny) - 3 - y1)
+        rx1, ry1 = min(x2 - x1, int(nx + nw) + 3 - x1), min(y2 - y1, int(ny + nh) + 3 - y1)
+        if rx1 > rx0 and ry1 > ry0:
+            added_roi[ry0:ry1, rx0:rx1] = False
+    added_px = int(np.count_nonzero(added_roi))
+    if not added_px:
+        return cleanup_mask, 0
+    out = np.asarray(cleanup_mask).copy()
+    out[y1:y2, x1:x2][added_roi] = 255
+    return out, added_px
+
+
 def _fill_enclosed_glyph_holes(cleanup_mask, group):
     """Close holes the lettering mask fully encloses.
 
@@ -13955,21 +15298,28 @@ def _fill_enclosed_glyph_holes(cleanup_mask, group):
     so refilling it is safe. Holes larger than a line height squared are not
     glyph-sized and stay.
     """
-    mask = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
     lines = _cleanup_lines_for_group(group)
-    if not np.any(mask) or not lines:
+    if not lines:
         return cleanup_mask, 0
+    roi = _mask_roi(cleanup_mask, 2)
+    if roi is None:
+        return cleanup_mask, 0
+    ys_sl, xs_sl = roi
+    mask_roi = (np.asarray(cleanup_mask)[ys_sl, xs_sl] > 0).astype(np.uint8)
     limit = max(int(line.box[3]) for line in lines) ** 2
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
+    # Pad by 1px of zeros so background touching the ROI edge is guaranteed to
+    # connect to the outer border label and is never mistaken for an enclosed hole.
+    padded = np.pad(mask_roi, 1, mode="constant", constant_values=0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(1 - padded, connectivity=4)
     edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
     holes = [label for label in range(1, count)
              if label not in edge and stats[label, cv2.CC_STAT_AREA] <= limit]
     if not holes:
         return cleanup_mask, 0
-    fill = np.isin(labels, holes)
+    fill_roi = np.isin(labels[1:-1, 1:-1], holes)
     filled = np.asarray(cleanup_mask).copy()
-    filled[fill] = 255
-    return filled, int(np.count_nonzero(fill))
+    filled[ys_sl, xs_sl][fill_roi] = 255
+    return filled, int(np.count_nonzero(fill_roi))
 
 
 def _antialias_fringe_mask(original_bgr, cleanup_mask, group):
@@ -13994,7 +15344,6 @@ def _antialias_fringe_mask(original_bgr, cleanup_mask, group):
     if (not config.CLEAN_FRINGE_EVIDENCE or original_bgr is None or cleanup_mask is None
             or not np.any(cleanup_mask) or original_bgr.shape[:2] != empty.shape):
         return empty, metrics
-    gray = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     mask_all = np.asarray(cleanup_mask) > 0
     height, width = mask_all.shape
     fringe = np.zeros(mask_all.shape, dtype=bool)
@@ -14012,7 +15361,7 @@ def _antialias_fringe_mask(original_bgr, cleanup_mask, group):
         roi_mask &= own
         if np.count_nonzero(roi_mask) < 8:
             continue
-        roi_gray = gray[y1:y2, x1:x2]
+        roi_gray = cv2.cvtColor(original_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
         distance = cv2.distanceTransform((~roi_mask).astype(np.uint8), cv2.DIST_L2, 3)
         near = (~mask_all[y1:y2, x1:x2]) & (distance <= radius)
         far = (~mask_all[y1:y2, x1:x2]) & (distance >= radius + 3) & (distance <= radius + 6)
@@ -14078,7 +15427,7 @@ def _antialias_fringe_mask(original_bgr, cleanup_mask, group):
         if np.any(added):
             fringe[y1:y2, x1:x2] |= added
             metrics["antialias_fringe_lines"] += 1
-    stroke_band, stroke_width = _group_stroke_band(gray, mask_all, _cleanup_lines_for_group(group))
+    stroke_band, stroke_width = _group_stroke_band(original_bgr, mask_all, _cleanup_lines_for_group(group))
     metrics["lettering_stroke_width"] = stroke_width
     metrics["lettering_stroke_pixels"] = int(np.count_nonzero(stroke_band & ~mask_all))
     fringe |= stroke_band
@@ -14146,10 +15495,16 @@ def in_mask_residual_metrics(original_bgr, cleaned_bgr, cleanup_mask):
     empty = {"status": "not_measured", "decision_impact": "none"}
     if original_bgr is None or cleaned_bgr is None or cleanup_mask is None:
         return empty
-    mask = np.asarray(cleanup_mask) > 0
-    if (not np.any(mask) or original_bgr.shape[:2] != mask.shape
-            or cleaned_bgr.shape[:2] != mask.shape):
+    mask_arr = np.asarray(cleanup_mask)
+    if (original_bgr.shape[:2] != mask_arr.shape[:2]
+            or cleaned_bgr.shape[:2] != mask_arr.shape[:2]):
         return empty
+    roi = _mask_roi(mask_arr, 16)
+    if roi is None:
+        return empty
+    mask = mask_arr[roi] > 0
+    original_bgr = original_bgr[roi]
+    cleaned_bgr = cleaned_bgr[roi]
     mask_u8 = mask.astype(np.uint8) * 255
     ring = (cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0) & ~(
         cv2.dilate(mask_u8, np.ones((3, 3), np.uint8)) > 0)
@@ -14630,15 +15985,22 @@ def _legible_source_residual(cleaned_bgr, group, *, include_shared_tokens=False)
     group_text = str(getattr(group, "text", "") or "")
     target_text = "" if include_shared_tokens else str(getattr(group, "translation", "") or "")
     source_tokens = set(source_completeness.meaningful_tokens(group_text))
-    source_script_chars = set(_NON_LATIN_SCRIPT_CHARS_RE.findall(group_text))
-    target_script_chars = set(_NON_LATIN_SCRIPT_CHARS_RE.findall(target_text))
-    if not source_tokens and not source_script_chars:
+    # CJK scripts are logographic/syllabic (one glyph can be a full word), whereas
+    # Cyrillic is alphabetic like Latin: match Cyrillic words (>=2 chars) rather than
+    # single isolated letters so stray 1-char OCR noise does not reject clean fills.
+    source_cjk_chars = set(_HANGUL_SCRIPT_RE.findall(group_text)) | set(_JA_ZH_SCRIPT_RE.findall(group_text))
+    target_cjk_chars = set(_HANGUL_SCRIPT_RE.findall(target_text)) | set(_JA_ZH_SCRIPT_RE.findall(target_text))
+    source_cyrillic_words = {w.casefold() for w in re.findall(r"[\u0400-\u04ff]{2,}", group_text)}
+    target_cyrillic_words = {w.casefold() for w in re.findall(r"[\u0400-\u04ff]{2,}", target_text)}
+    has_non_latin = bool(source_cjk_chars or source_cyrillic_words)
+    if not source_tokens and not has_non_latin:
         return {"status": "unavailable", "reason": "no_meaningful_source_tokens"}
     x1 = min(int(line.box[0]) for line in lines)
     y1 = min(int(line.box[1]) for line in lines)
     x2 = max(int(line.box[0] + line.box[2]) for line in lines)
     y2 = max(int(line.box[1] + line.box[3]) for line in lines)
-    line_height = max(int(line.box[3]) for line in lines)
+    line_height = max(int(round(_line_true_height(line))) for line in lines)
+    tilted_lines = any(abs(_line_angle_degrees(ln)) >= 5.0 for ln in lines)
     height, width = cleaned_bgr.shape[:2]
     errors = []
     if _RESIDUAL_OCR_ENGINES:
@@ -14653,7 +16015,8 @@ def _legible_source_residual(cleaned_bgr, group, *, include_shared_tokens=False)
     if not engines:
         return {"status": "unavailable", "reason": "engine_unavailable", "engine_errors": errors}
     read_stream = []
-    read_script_chars = set()
+    read_cjk_chars = set()
+    read_cyrillic_words = set()
     # The detector's reading depends on the crop (a margin of half a line missed
     # "RURAL" that a full line of margin read); either crop reading a source word
     # means it is still there.
@@ -14661,43 +16024,93 @@ def _legible_source_residual(cleaned_bgr, group, *, include_shared_tokens=False)
     # neighbouring caption with the same words (two "*flicker*" on one page).
     own_pad = max(2, int(round(0.25 * line_height)))
     own = (x1 - own_pad, y1 - own_pad, x2 + own_pad, y2 + own_pad)
-    min_conf = 0.45 if source_script_chars else 0.5
+    min_conf = 0.45 if has_non_latin else 0.5
     for pad in (max(4, int(round(0.5 * line_height))), max(8, line_height)):
         cx, cy = max(0, x1 - pad), max(0, y1 - pad)
         crop = cleaned_bgr[cy:min(height, y2 + pad), cx:min(width, x2 + pad)]
         if not crop.size:
             continue
+        ocr_crop = crop
+        own_crop_mask = None
+        if tilted_lines:
+            own_crop_mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+            for ln in lines:
+                poly = _line_poly_points(ln)
+                if poly is not None and len(poly) >= 3 and np.all(np.isfinite(poly)):
+                    pts = np.round(poly - np.array([cx, cy], dtype=np.float32)).astype(np.int32)
+                    cv2.fillPoly(own_crop_mask, [pts], 255)
+                else:
+                    lx, ly, lw, lh = (int(v) for v in ln.box)
+                    own_crop_mask[
+                        max(0, ly - cy):min(crop.shape[0], ly + lh - cy),
+                        max(0, lx - cx):min(crop.shape[1], lx + lw - cx),
+                    ] = 255
+            if np.any(own_crop_mask):
+                k_r = own_pad + 4
+                k_sz = k_r * 2 + 1
+                own_crop_mask = cv2.dilate(
+                    own_crop_mask,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)),
+                    iterations=1,
+                )
+                own_pixels = crop[own_crop_mask > 0]
+                if own_pixels.size:
+                    fill_bgr = np.median(own_pixels, axis=0).astype(crop.dtype)
+                    ocr_crop = crop.copy()
+                    ocr_crop[own_crop_mask == 0] = fill_bgr
         for _engine, text, _confidence, crop_lines in _reocr_crop_candidates(
-                engines, crop, errors=errors):
+                engines, ocr_crop, errors=errors):
             for item in crop_lines:
                 if float(item.confidence or 0.0) < min_conf:
                     continue
                 bx, by, bw, bh = (int(v) for v in item.box)
-                ix = max(0, min(cx + bx + bw, own[2]) - max(cx + bx, own[0]))
-                iy = max(0, min(cy + by + bh, own[3]) - max(cy + by, own[1]))
-                if ix * iy >= 0.3 * max(1, bw * bh):
-                    read_stream.extend(source_completeness.fold_tokens(item.text))
-                    if source_script_chars:
-                        read_script_chars.update(_NON_LATIN_SCRIPT_CHARS_RE.findall(str(item.text or "")))
-        if read_stream or read_script_chars:
+                if tilted_lines and own_crop_mask is not None and np.any(own_crop_mask):
+                    ix1, iy1 = max(0, bx), max(0, by)
+                    ix2 = min(own_crop_mask.shape[1], bx + max(1, bw))
+                    iy2 = min(own_crop_mask.shape[0], by + max(1, bh))
+                    if ix2 <= ix1 or iy2 <= iy1:
+                        continue
+                    inside_px = int(np.count_nonzero(own_crop_mask[iy1:iy2, ix1:ix2]))
+                    if inside_px < 0.3 * max(1, bw * bh):
+                        continue
+                else:
+                    ix = max(0, min(cx + bx + bw, own[2]) - max(cx + bx, own[0]))
+                    iy = max(0, min(cy + by + bh, own[3]) - max(cy + by, own[1]))
+                    if ix * iy < 0.3 * max(1, bw * bh):
+                        continue
+                if True:
+                    item_txt = str(item.text or "")
+                    read_stream.extend(source_completeness.fold_tokens(item_txt))
+                    if source_cjk_chars:
+                        read_cjk_chars.update(_HANGUL_SCRIPT_RE.findall(item_txt))
+                        read_cjk_chars.update(_JA_ZH_SCRIPT_RE.findall(item_txt))
+                    if source_cyrillic_words:
+                        read_cyrillic_words.update(
+                            w.casefold() for w in re.findall(r"[\u0400-\u04ff]{2,}", item_txt)
+                        )
+        if read_stream or read_cjk_chars or read_cyrillic_words:
             _early_present = source_completeness._represented_token_forms(
                 source_completeness.fold_tokens(group_text), [read_stream])
             _early_target = set() if include_shared_tokens else set(source_completeness.fold_tokens(target_text))
             if any(tok in _early_present and tok not in _early_target for tok in source_tokens):
                 break
-            if (source_script_chars & read_script_chars) - target_script_chars:
+            if (source_cjk_chars & read_cjk_chars) - target_cjk_chars:
                 break
-    if errors and not read_stream and not read_script_chars:
+            if (source_cyrillic_words & read_cyrillic_words) - target_cyrillic_words:
+                break
+    if errors and not read_stream and not read_cjk_chars and not read_cyrillic_words:
         return {"status": "unavailable", "reason": "engine_failed", "engine_errors": errors}
     present = source_completeness._represented_token_forms(
         source_completeness.fold_tokens(group_text), [read_stream])
     target_tokens = set() if include_shared_tokens else set(source_completeness.fold_tokens(target_text))
     legible_set = {token for token in source_tokens if token in present and token not in target_tokens}
-    if source_script_chars:
-        legible_set.update((source_script_chars & read_script_chars) - target_script_chars)
+    if source_cjk_chars:
+        legible_set.update((source_cjk_chars & read_cjk_chars) - target_cjk_chars)
+    if source_cyrillic_words:
+        legible_set.update((source_cyrillic_words & read_cyrillic_words) - target_cyrillic_words)
     legible = sorted(legible_set)
     return {"status": "legible" if legible else "not_legible",
-            "legible_source_tokens": legible, "read_token_count": len(read_stream)}
+            "legible_source_tokens": legible, "read_token_count": len(read_stream) + len(read_cyrillic_words)}
 
 
 def residual_source_lettering_metrics(
@@ -15427,15 +16840,16 @@ def _build_display_source_evidence_mask(image_shape, group):
     for line in _cleanup_lines_for_group(group):
         line_mask = np.zeros(image_shape[:2], dtype=np.uint8)
         cv2.fillPoly(line_mask, [np.asarray(line.polygon, dtype=np.int32)], 255)
+        line_h = max(1, int(round(_line_true_height(line))))
         if relaxed_light_context:
             padding = max(
-                _mask_padding(line.box),
-                min(64, int(round(max(1, int(line.box[3])) * 0.34))),
+                _mask_padding(line.box, line=line),
+                min(64, int(round(line_h * 0.34))),
             )
         else:
             padding = max(
-                _mask_padding(line.box),
-                min(48, int(round(max(1, int(line.box[3])) * 0.18))),
+                _mask_padding(line.box, line=line),
+                min(48, int(round(line_h * 0.18))),
             )
         if padding > 0:
             line_mask = cv2.dilate(
@@ -15453,7 +16867,7 @@ def _build_display_source_evidence_mask(image_shape, group):
                 240,
                 max(96, int(round(max(1, int(group.box[2])) * 0.36))),
             )
-            ypad = min(60, max(24, int(round(max(1, h) * 0.32))))
+            ypad = min(60, max(24, int(round(line_h * 0.32))))
             cv2.rectangle(
                 mask,
                 (max(0, x - xpad), max(0, y - ypad)),
@@ -15477,8 +16891,7 @@ def _light_enclosure_interior(original_bgr, group, background_metrics):
     lines = _cleanup_lines_for_group(group)
     if original_bgr is None or not lines:
         return None
-    gray = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY)
-    height, width = gray.shape
+    height, width = original_bgr.shape[:2]
     line_h = max(int(line.box[3]) for line in lines)
     x1 = min(int(line.box[0]) for line in lines)
     y1 = min(int(line.box[1]) for line in lines)
@@ -15487,19 +16900,26 @@ def _light_enclosure_interior(original_bgr, group, background_metrics):
     # Balloons are larger than their text; the window grows with the text block.
     pad = max(5 * line_h, int(round(1.8 * max(x2 - x1, y2 - y1))), 160)
     wx1, wy1, wx2, wy2 = max(0, x1 - pad), max(0, y1 - pad), min(width, x2 + pad), min(height, y2 + pad)
-    roi = gray[wy1:wy2, wx1:wx2]
+    roi = cv2.cvtColor(original_bgr[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY)
     box = np.zeros(roi.shape, dtype=bool)
     box[y1 - wy1:y2 - wy1, x1 - wx1:x2 - wx1] = True
     level = float(np.median(np.asarray(
         (background_metrics or {}).get("local_background_median_bgr") or [np.percentile(roi, 90)] * 3)))
-    if np.any(box):
-        box_p75 = float(np.percentile(roi[box], 75))
-        box_p85 = float(np.percentile(roi[box], 85))
-        if box_p75 >= 215.0:
-            level = max(level, box_p85, 215.0)
+    polarity = str((background_metrics or {}).get("local_background_polarity") or "")
+    box_gray = roi[box] if np.any(box) else np.empty((0,), dtype=np.uint8)
+    box_p25 = float(np.percentile(box_gray, 25)) if box_gray.size else 0.0
+    box_median = float(np.median(box_gray)) if box_gray.size else 0.0
+    box_p75 = float(np.percentile(box_gray, 75)) if box_gray.size else 0.0
+    box_p85 = float(np.percentile(box_gray, 85)) if box_gray.size else 0.0
+    box_is_white_interior = bool(box_p25 >= 100.0 and box_median >= 205.0 and box_p75 >= 235.0)
+    if level < 140.0 and polarity != "dark_text_on_light_bg" and not box_is_white_interior:
+        return None
+    if box_is_white_interior or (box_p75 >= 215.0 and level >= 140.0):
+        level = max(level, box_p85, 215.0)
     if level < 185.0:
         return None
     region = None
+    box_px = max(1, int(np.count_nonzero(box)))
     for close_border in (False, True):
         for delta in (40.0, 22.0, 12.0):
             thresh = max(180.0, level - delta)
@@ -15512,7 +16932,8 @@ def _light_enclosure_interior(original_bgr, group, background_metrics):
                 light = (roi >= thresh).astype(np.uint8)
             count, labels, stats, _ = cv2.connectedComponentsWithStats(light, 4)
             inside_box = np.bincount(labels[box], minlength=count)
-            owners = [label for label in range(1, count) if inside_box[label] > 0.05 * np.count_nonzero(box)]
+            min_owner_px = 0.05 * box_px
+            owners = [label for label in range(1, count) if inside_box[label] > min_owner_px]
             if not owners:
                 continue
             cand_region = np.isin(labels, owners)
@@ -15522,8 +16943,21 @@ def _light_enclosure_interior(original_bgr, group, background_metrics):
                 or (wx1 > 0 and cand_region[:, 0].any())
                 or (wx2 < width and cand_region[:, -1].any())
             )
-            if not open_interior_edge and np.count_nonzero(cand_region) <= 0.35 * (width * height):
+            page_edges_touched = (
+                int(wy1 == 0 and bool(cand_region[0, :].any()))
+                + int(wy2 == height and bool(cand_region[-1, :].any()))
+                + int(wx1 == 0 and bool(cand_region[:, 0].any()))
+                + int(wx2 == width and bool(cand_region[:, -1].any()))
+            )
+            cand_px = int(np.count_nonzero(cand_region))
+            leaks_page_margin = (
+                page_edges_touched >= 2
+                or (page_edges_touched >= 1 and cand_px > max(10 * box_px, int(0.12 * width * height)))
+            )
+            max_region_ratio = 0.35 if page_edges_touched == 0 else 0.25
+            if not open_interior_edge and not leaks_page_margin and cand_px <= max_region_ratio * (width * height):
                 region = cand_region
+                region_area_cap = max_region_ratio * (width * height)
                 break
         if region is not None:
             break
@@ -15532,9 +16966,29 @@ def _light_enclosure_interior(original_bgr, group, background_metrics):
     filled = region.astype(np.uint8) * 255
     contours, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(filled, contours, -1, 255, thickness=-1)
+    if np.count_nonzero(filled) > region_area_cap:
+        return None
     filled = cv2.erode(filled, np.ones((3, 3), np.uint8))
-    interior = np.zeros(gray.shape, dtype=bool)
-    interior[wy1:wy2, wx1:wx2] = filled > 0
+    filled_bool = filled > 0
+    # A true balloon/box enclosure must actually hold the group's lettering, not merely
+    # touch 5% of it (e.g. a split light/dark background or a partial UI bar). Clipping
+    # cleanup_mask to a partial light patch would leave the unenclosed letters uncleaned.
+    if float(np.count_nonzero(filled_bool & box)) / float(box_px) < 0.78:
+        return None
+    for line in lines:
+        lx, ly, lw, lh = (int(v) for v in line.box)
+        if lw <= 0 or lh <= 0:
+            continue
+        ly1 = max(0, ly - wy1)
+        ly2 = min(filled_bool.shape[0], ly + lh - wy1)
+        lx1 = max(0, lx - wx1)
+        lx2 = min(filled_bool.shape[1], lx + lw - wx1)
+        line_area = max(1, (ly2 - ly1) * (lx2 - lx1))
+        if ly2 > ly1 and lx2 > lx1:
+            if float(np.count_nonzero(filled_bool[ly1:ly2, lx1:lx2])) / float(line_area) < 0.65:
+                return None
+    interior = np.zeros((height, width), dtype=bool)
+    interior[wy1:wy2, wx1:wx2] = filled_bool
     return interior
 
 
@@ -15802,15 +17256,27 @@ def _remove_text_for_group(
     group.light_enclosure_interior = None
     ring_level = float(np.median(np.asarray(
         (background_metrics or {}).get("local_background_median_bgr") or [0, 0, 0])))
+    ring_polarity = str((background_metrics or {}).get("local_background_polarity") or "")
     if config.CLEAN_CLIP_TO_ENCLOSURE:
         gx_e, gy_e, gw_e, gh_e = (int(v) for v in group.box)
         box_roi_e = original_bgr[
             max(0, gy_e):min(original_bgr.shape[0], gy_e + max(1, gh_e)),
             max(0, gx_e):min(original_bgr.shape[1], gx_e + max(1, gw_e)),
         ]
+        box_gray_e = cv2.cvtColor(box_roi_e, cv2.COLOR_BGR2GRAY) if box_roi_e.size else np.empty((0,), dtype=np.uint8)
         box_light_e = bool(
-            box_roi_e.size
-            and float(np.percentile(cv2.cvtColor(box_roi_e, cv2.COLOR_BGR2GRAY), 75)) >= 215.0
+            box_gray_e.size
+            and (
+                (
+                    float(np.percentile(box_gray_e, 25)) >= 100.0
+                    and float(np.median(box_gray_e)) >= 205.0
+                    and float(np.percentile(box_gray_e, 75)) >= 235.0
+                )
+                or (
+                    (ring_level >= 140.0 or ring_polarity == "dark_text_on_light_bg")
+                    and float(np.percentile(box_gray_e, 75)) >= 215.0
+                )
+            )
         )
         if background_type in {"white_balloon", "narration_box"} or ring_level >= 200 or box_light_e:
             group.light_enclosure_interior = _light_enclosure_interior(
@@ -15852,6 +17318,8 @@ def _remove_text_for_group(
         )
         if np.any(detached_dark_mask):
             cleanup_mask = cv2.bitwise_or(cleanup_mask, detached_dark_mask)
+            if source_evidence_mask is not None:
+                source_evidence_mask = cv2.bitwise_or(source_evidence_mask, detached_dark_mask)
             component_metrics["text_component_pixels"] = int(
                 component_metrics.get("text_component_pixels", 0)
                 + detached_dark_metrics["detached_dark_text_pixels"]
@@ -15864,6 +17332,8 @@ def _remove_text_for_group(
         )
         if np.any(detached_mask):
             cleanup_mask = cv2.bitwise_or(cleanup_mask, detached_mask)
+            if source_evidence_mask is not None:
+                source_evidence_mask = cv2.bitwise_or(source_evidence_mask, detached_mask)
             component_metrics["text_component_pixels"] = int(
                 component_metrics.get("text_component_pixels", 0)
                 + detached_metrics["detached_text_pixels"]
@@ -15882,6 +17352,14 @@ def _remove_text_for_group(
         if np.any(halo_mask):
             cleanup_mask = cv2.bitwise_or(cleanup_mask, halo_mask)
         component_metrics.update(halo_metrics)
+        cleanup_mask, outline_ext_pixels = _extend_white_outlined_lettering_mask(
+            original_bgr, cleanup_mask, group
+        )
+        component_metrics["white_outline_extended_pixels"] = outline_ext_pixels
+        if outline_ext_pixels:
+            component_metrics["text_component_pixels"] = int(
+                component_metrics.get("text_component_pixels", 0) + outline_ext_pixels
+            )
         cleanup_mask, hole_pixels = _fill_enclosed_glyph_holes(cleanup_mask, group)
         component_metrics["enclosed_glyph_hole_pixels"] = hole_pixels
         if hole_pixels:
@@ -15914,6 +17392,43 @@ def _remove_text_for_group(
         # its frame and the art beyond are painted out so they cannot pose as such.
         detector_view = original_bgr.copy()
         detector_view[~enclosure] = np.median(original_bgr[enclosure], axis=0).astype(original_bgr.dtype)
+    elif abs(_group_tilt_angle_degrees(group)) >= 5.0:
+        # On unenclosed tilted UI/comment cards, axis-aligned line.box rectangles
+        # slice across slanted card borders and adjacent comment dividers; paint
+        # out pixels outside the tilted text-polygon corridor before checking art.
+        tilt_lines = _cleanup_lines_for_group(group)
+        if tilt_lines:
+            corridor = np.zeros(original_bgr.shape[:2], dtype=np.uint8)
+            for ln in tilt_lines:
+                poly = _line_poly_points(ln)
+                if poly is not None and len(poly) >= 3 and np.all(np.isfinite(poly)):
+                    cv2.fillPoly(corridor, [np.round(poly).astype(np.int32)], 255)
+                else:
+                    lx, ly, lw, lh = (int(v) for v in ln.box)
+                    corridor[
+                        max(0, ly):min(corridor.shape[0], ly + lh),
+                        max(0, lx):min(corridor.shape[1], lx + lw),
+                    ] = 255
+            if np.any(corridor):
+                max_h = max(_line_true_height(ln) for ln in tilt_lines)
+                pad_c = max(6, int(round(0.30 * max_h)))
+                k_c = pad_c * 2 + 1
+                corridor = cv2.dilate(
+                    corridor,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_c, k_c)),
+                    iterations=1,
+                )
+                corridor_bg = (corridor > 0) & (np.asarray(cleanup_mask) == 0)
+                bg_samples = (
+                    original_bgr[corridor_bg]
+                    if np.any(corridor_bg)
+                    else original_bgr[corridor > 0]
+                )
+                if bg_samples.size:
+                    detector_view = original_bgr.copy()
+                    detector_view[corridor == 0] = np.median(bg_samples, axis=0).astype(
+                        original_bgr.dtype
+                    )
     boundary_conflict = detect_linear_boundary_conflict(
         detector_view,
         cleanup_mask,
@@ -15978,13 +17493,11 @@ def _remove_text_for_group(
             boundary_conflict = {**boundary_conflict, "status": "structure_continued"}
     if (boundary_conflict["status"] == "review_required"
             and not boundary_conflict.get("candidate_curved_segment_count")
-            and (getattr(group, "background_metrics", None) or {}).get(
-                "local_background_spatial_class") == "PROVEN_UNIFORM"
             and _conflict_is_lettering_outline(original_bgr, group, boundary_conflict)):
-        # The ring round the lettering was measured as one tone, so no art line crosses
-        # out of it, and the "line" has the colour of the lettering's own outline (the
-        # white strokes of two stacked outlined lines merge into a horizontal band).
-        # A line in the ink's colour stays a review case (strike-through or art).
+        # The conflicting segment lies on the lettering's own proven white outline
+        # (e.g. thick white outlines of stacked/columnar outlined text forming a straight
+        # bright band). A line in the ink's colour or outside the white outline stays a
+        # review case (strike-through or art).
         boundary_conflict = {**boundary_conflict, "status": "uniform_ring_no_art_line"}
         metrics["boundary_conflict_dismissed_by_uniform_ring"] = True
     if boundary_conflict["status"] == "review_required":
@@ -16341,10 +17854,10 @@ def _textured_overmask_evidence(mask, group_box, text_component_pixels, *,
 
 
 def _mask_shape_metrics(mask, group_box):
-    ys, xs = np.where(mask > 0)
     gx, gy, gw, gh = group_box
     group_area = max(1, int(gw * gh))
-    if not len(xs):
+    y1, y2, x1, x2 = _mask_bbox_bounds(mask, pad=0)
+    if y2 <= y1 or x2 <= x1:
         return {
             "mask_bounding_box": None,
             "mask_bounding_box_fill_ratio": 0.0,
@@ -16353,11 +17866,11 @@ def _mask_shape_metrics(mask, group_box):
             "largest_mask_component_to_group_ratio": 0.0,
             "broad_rectangular_mask": False,
         }
-    x1, x2 = int(xs.min()), int(xs.max()) + 1
-    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    roi = np.asarray(mask[y1:y2, x1:x2])
+    roi_u8 = roi if roi.dtype == np.uint8 else (roi > 0).astype(np.uint8)
     bbox_area = max(1, (x2 - x1) * (y2 - y1))
-    mask_area = int(len(xs))
-    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    mask_area = int(cv2.countNonZero(roi_u8))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(roi_u8, 8)
     largest = max(
         (int(stats[label, cv2.CC_STAT_AREA]) for label in range(1, count)),
         default=0,
@@ -16699,21 +18212,27 @@ def _textured_fill_shift_metrics(original_bgr, cleaned_bgr, group, cleanup_mask)
     # A ring surrounds the mask, so a linear gradient has the same median on both.
     if profile.startswith("solid_") or bg_metrics.get("cleanup_fill_source") == "white_enclosure_paper_median":
         return empty
-    if cleanup_mask is None or not np.any(cleanup_mask):
+    if cleanup_mask is None:
         return empty
-    mask = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
-    ring = (cv2.dilate(mask, np.ones((9, 9), np.uint8)) > 0) & ~(
-        cv2.dilate(mask, np.ones((3, 3), np.uint8)) > 0)
+    roi = _mask_roi(cleanup_mask, 10)
+    if roi is None:
+        return empty
+    ys_sl, xs_sl = roi
+    mask_roi = (np.asarray(cleanup_mask)[ys_sl, xs_sl] > 0).astype(np.uint8)
+    ring = (cv2.dilate(mask_roi, np.ones((9, 9), np.uint8)) > 0) & ~(
+        cv2.dilate(mask_roi, np.ones((3, 3), np.uint8)) > 0)
     enclosure = getattr(group, "light_enclosure_interior", None)
-    if isinstance(enclosure, np.ndarray) and enclosure.shape == ring.shape and np.count_nonzero(ring & enclosure) >= 30:
-        ring = ring & enclosure
+    if isinstance(enclosure, np.ndarray) and enclosure.shape == np.asarray(cleanup_mask).shape[:2]:
+        encl_roi = enclosure[ys_sl, xs_sl]
+        if np.count_nonzero(ring & encl_roi) >= 30:
+            ring = ring & encl_roi
     if np.count_nonzero(ring) < 30:
         return empty
-    cleaned = cv2.cvtColor(np.asarray(cleaned_bgr), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    cleaned = cv2.cvtColor(np.asarray(cleaned_bgr)[ys_sl, xs_sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
     ring_values = cleaned[ring]
     ring_median = float(np.median(ring_values))
     limit = max(12.0, 0.5 * 1.4826 * float(np.median(np.abs(ring_values - ring_median))))
-    shift = float(np.median(cleaned[mask > 0])) - ring_median
+    shift = float(np.median(cleaned[mask_roi > 0])) - ring_median
     return {"textured_fill_shift": round(shift, 3), "textured_fill_shift_limit": round(limit, 3),
             "textured_fill_shift_rejected": bool(abs(shift) > limit)}
 
@@ -16728,6 +18247,20 @@ def _ring_proven_uniform_solid(background_metrics) -> bool:
     metrics = background_metrics or {}
     return (metrics.get("local_background_spatial_class") == "PROVEN_UNIFORM"
             and metrics.get("local_background_class") in {"solid_light", "solid_dark"})
+
+
+def _ring_proven_smooth_surface(background_metrics) -> bool:
+    """Ring around the lettering is a smooth, edgeless solid or pastel gradient."""
+    metrics = background_metrics or {}
+    if _ring_proven_uniform_solid(metrics):
+        return True
+    return (
+        metrics.get("local_background_spatial_class") == "SMOOTH_NONUNIFORM"
+        and float(metrics.get("local_background_spatial_plane_residual", 99.0)) <= 3.0
+        and float(metrics.get("local_background_spatial_edge_fraction", 1.0)) <= 0.005
+        and float(metrics.get("local_background_luminance_std", 99.0)) <= 12.0
+        and float(metrics.get("background_edge_density", 1.0)) <= 0.01
+    )
 
 
 def _flat_patch_artifact_metrics(original_bgr, cleaned_bgr, group, cleanup_mask):
@@ -17132,6 +18665,23 @@ def _dark_blotch_artifact_metrics(
     ink = float(np.percentile(in_mask, 95)) if in_mask.size else 255.0
     lettering_colored = original_gray >= ink - 0.25 * max(0.0, ink - 45.0)
     outside = np.asarray(cleanup_mask) == 0
+    # Precompute the whole-mask outer ring backdrop once so interior components
+    # (e.g. white-outline counters enclosed inside wide kanji strokes) can still
+    # be checked against the dark backdrop surrounding the lettering mask.
+    mask_outer_ring = (
+        cv2.dilate((np.asarray(cleanup_mask) > 0).astype(np.uint8), np.ones((25, 25), np.uint8)) > 0
+    ) & outside
+    mask_ring_backdrop = (
+        original_gray[mask_outer_ring].astype(np.float32)
+        if np.count_nonzero(mask_outer_ring) >= 30
+        else None
+    )
+    mask_ring_median = float(np.median(mask_ring_backdrop)) if mask_ring_backdrop is not None else None
+    mask_ring_mad = (
+        float(np.median(np.abs(mask_ring_backdrop - mask_ring_median)))
+        if mask_ring_backdrop is not None
+        else None
+    )
     islands = np.zeros(new_dark.shape, dtype=bool)
     page_height, page_width = new_dark.shape
     for label in range(1, count):
@@ -17151,17 +18701,28 @@ def _dark_blotch_artifact_metrics(
         # backdrop right outside the mask, so it is that backdrop restored.
         around = (cv2.dilate(component.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0) & outside_window
         backdrop = gray_window[around].astype(np.float32) if np.count_nonzero(around) >= 30 else None
+        if backdrop is not None:
+            bd_median = float(np.median(backdrop))
+            bd_mad = float(np.median(np.abs(backdrop - bd_median)))
+        elif mask_ring_backdrop is not None and not np.any(touch & outside_window):
+            # Completely interior to cleanup_mask (e.g. counter inside a wide outlined
+            # glyph): compare against the verified outer ring of cleanup_mask itself.
+            bd_median = mask_ring_median
+            bd_mad = mask_ring_mad
+        else:
+            bd_median = None
+            bd_mad = None
         restores_backdrop = bool(
-            backdrop is not None
+            bd_median is not None
             # The tone match on a plain (low-spread) backdrop is the evidence; the
             # letters' antialiased edge keeps the lettering share near 0.7 even
             # where the region was all letters. Busy art never qualifies.
-            and float(np.median(np.abs(backdrop - np.median(backdrop)))) <= 12.0
+            and bd_mad <= 12.0
             # Light art that continues out of the mask (a line under the text)
             # was erased, not lettering removed.
             and not np.any(touch & outside_window & (gray_window >= 90))
             and np.mean(lettering_colored[window][component]) >= 0.5
-            and abs(float(np.mean(cleaned_gray[window][component])) - float(np.median(backdrop))) <= 25
+            and abs(float(np.mean(cleaned_gray[window][component])) - bd_median) <= 25
         )
         if not continues_dark_art and not restores_backdrop:
             islands[window] |= component
@@ -17225,7 +18786,7 @@ def _glyph_footprint_padding(group, base):
     """
 
     heights = [
-        int(line.box[3])
+        _line_true_height(line)
         for line in _cleanup_lines_for_group(group)
         if int(line.box[3]) > 0
     ]
@@ -17289,6 +18850,70 @@ def _line_polarity_level(gray, line, median):
     return median
 
 
+def _classify_line_foreground(roi_gray, line, median, contrast, poly_mask=None):
+    """Return ``(foreground_bool, bright_on_light, blackhat, tophat)`` for one line ROI.
+
+    Detects dark glyphs on light fills, bright glyphs on dark fills, mid-tone
+    lettering via polarity-gated black/top-hats, and faint bright lettering
+    resting on light-grey gradient fades (``138 <= median <= 232``).
+    """
+    h_eff = max(1, int(round(_line_true_height(line))))
+    values = roi_gray[poly_mask] if poly_mask is not None else roi_gray
+    blackhat = tophat = None
+    bright_on_light = False
+    if median >= 138:
+        threshold = max(25.0, min(205.0, median - max(16.0, contrast * 0.28)))
+        foreground = roi_gray <= threshold
+        if 138 <= median <= 232:
+            roi_u8 = (
+                roi_gray
+                if roi_gray.dtype == np.uint8
+                else np.clip(roi_gray, 0, 255).astype(np.uint8)
+            )
+            k = max(7, min(21, int(round(h_eff * 0.45)) | 1))
+            fade_tophat = cv2.morphologyEx(
+                roi_u8,
+                cv2.MORPH_TOPHAT,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+            )
+            bright_thresh = min(250.0, median + max(10.0, contrast * 0.25))
+            bright_fg = (roi_gray >= bright_thresh) & (fade_tophat >= 8)
+            if poly_mask is not None:
+                dark_in = foreground & poly_mask
+                bright_in = bright_fg & poly_mask
+                poly_area = max(1, int(np.count_nonzero(poly_mask)))
+            else:
+                dark_in = foreground
+                bright_in = bright_fg
+                poly_area = max(1, int(roi_gray.size))
+            dark_count = int(np.count_nonzero(dark_in))
+            bright_count = int(np.count_nonzero(bright_in))
+            if bright_count >= 12 and (
+                bright_count > dark_count * 1.25 or dark_count < 0.04 * poly_area
+            ):
+                has_real_dark = (
+                    dark_count >= max(20, int(round(0.08 * poly_area)))
+                    and float(np.median(roi_gray[dark_in])) <= median - 45.0
+                )
+                if has_real_dark:
+                    foreground = foreground | bright_fg
+                else:
+                    foreground = bright_fg
+                    bright_on_light = True
+    elif median <= 118:
+        threshold = min(235.0, max(48.0, median + max(16.0, contrast * 0.28)))
+        foreground = roi_gray >= threshold
+    else:
+        roi_u8 = (
+            roi_gray
+            if roi_gray.dtype == np.uint8
+            else np.clip(roi_gray, 0, 255).astype(np.uint8)
+        )
+        blackhat, tophat = _midtone_hats(roi_u8, h_eff, values)
+        foreground = (blackhat >= 12) | (tophat >= 12)
+    return foreground, bright_on_light, blackhat, tophat
+
+
 def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     mask = np.zeros(gray.shape, dtype=np.uint8)
@@ -17297,8 +18922,19 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
     # Lettering of the same group may touch across lines (outlines merge between
     # rows); only ink running outside every line of the group is art.
     group_limit = None
+    cleanup_lines = _cleanup_lines_for_group(group)
+    group_has_light_line = False
+    for _ln in cleanup_lines:
+        _lx, _ly, _lw, _lh = (int(v) for v in _ln.box)
+        _patch = gray[
+            max(0, _ly):min(gray.shape[0], _ly + _lh),
+            max(0, _lx):min(gray.shape[1], _lx + _lw),
+        ]
+        if _patch.size >= 16 and float(np.median(_patch)) >= 175.0:
+            group_has_light_line = True
+            break
 
-    for line in _cleanup_lines_for_group(group):
+    for line in cleanup_lines:
         polygon_mask = np.zeros(gray.shape, dtype=np.uint8)
         cv2.fillPoly(polygon_mask, [np.asarray(line.polygon, dtype=np.int32)], 255)
         line_limit = polygon_mask.copy()
@@ -17326,6 +18962,7 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
                 group_limit = cv2.dilate(group_limit, np.ones((line_limit_padding * 2 + 1,) * 2, np.uint8))
             group_limit = cv2.bitwise_and(group_limit, maximum_mask)
         x, y, w, h = line.box
+        h_eff = max(1, int(round(_line_true_height(line))))
         x1 = max(0, int(x) - line_limit_padding)
         y1 = max(0, int(y) - line_limit_padding)
         x2 = min(gray.shape[1], int(x + w) + line_limit_padding)
@@ -17343,15 +18980,33 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
         lower = float(np.percentile(values, 20))
         upper = float(np.percentile(values, 80))
         contrast = max(8.0, upper - lower)
-        if median >= 138:
-            threshold = max(25.0, min(205.0, median - max(16.0, contrast * 0.28)))
-            foreground = roi_gray <= threshold
-        elif median <= 118:
-            threshold = min(235.0, max(48.0, median + max(16.0, contrast * 0.28)))
-            foreground = roi_gray >= threshold
+        p10 = float(np.percentile(values, 10))
+        p85 = float(np.percentile(values, 85))
+        bimodal_dark_ink = bool(
+            p10 <= 45.0
+            and (p85 >= 200.0 or (group_has_light_line and p85 >= 140.0))
+            and median < 138.0
+        )
+        if bimodal_dark_ink:
+            roi_u8 = (
+                roi_gray
+                if roi_gray.dtype == np.uint8
+                else np.clip(roi_gray, 0, 255).astype(np.uint8)
+            )
+            k_bh = max(7, min(17, int(round(h_eff * 0.38)) | 1))
+            blackhat = cv2.morphologyEx(
+                roi_u8,
+                cv2.MORPH_BLACKHAT,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh)),
+            )
+            foreground = (blackhat >= 14) & (roi_gray <= 115)
+            bright_on_light = False
+            tophat = None
+            median = 180.0
         else:
-            blackhat, tophat = _midtone_hats(roi_gray, h, values)
-            foreground = (blackhat >= 12) | (tophat >= 12)
+            foreground, bright_on_light, blackhat, tophat = _classify_line_foreground(
+                roi_gray, line, median, contrast, poly_mask=roi_poly
+            )
         foreground &= roi_poly
         foreground = cv2.morphologyEx(
             foreground.astype(np.uint8) * 255,
@@ -17361,7 +19016,7 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
 
         count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground, 8)
         selected = np.zeros_like(foreground)
-        line_area = max(1, w * h)
+        line_area = max(1, int(round(_line_true_area(line))))
         merged_networks = []
         accepted_labels = []
         continuation_cache = {}
@@ -17372,13 +19027,18 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
             if area < 2:
                 continue
             if (area > line_area * 0.34 or (cw > w * 0.82 and ch > h * 0.72)) and \
-                    _component_is_background_shaped(labels == label, area, cw, ch, h):
+                    _component_is_background_shaped(labels == label, area, cw, ch, h_eff):
                 # Background-shaped as a whole, but letters fused with same-colour
                 # art (hatching, a dark area) hide inside it: keep their strokes.
                 merged_networks.append(labels == label)
                 continue
-            if _component_continues_beyond_line_cached(gray, labels, label, stats[label], (x1, y1),
-                                                       group_limit, median, contrast, continuation_cache):
+            if (
+                not bimodal_dark_ink
+                and _component_continues_beyond_line_cached(
+                    gray, labels, label, stats[label], (x1, y1),
+                    group_limit, median, contrast, continuation_cache,
+                )
+            ):
                 continue
             accepted_labels.append(label)
             accepted_components += 1
@@ -17391,12 +19051,12 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
             if widths.size < 8:
                 widths = _stroke_widths(np.logical_or.reduce(merged_networks))
             stroke = float(np.percentile(widths, 75)) if widths.size else 0.0
-            dark_text = median >= 138
+            dark_text = (median >= 138) and not bright_on_light
             ink_values = roi_gray[foreground > 0]
             ink_level = float(np.percentile(ink_values, 5 if dark_text else 95))
             for network in merged_networks:
                 glyphs = _glyph_strokes_in_network(
-                    network, roi_gray, dark_text, ink_level, median, stroke, h)
+                    network, roi_gray, dark_text, ink_level, median, stroke, h_eff)
                 if np.any(glyphs):
                     selected[glyphs] = 255
                     accepted_components += 1
@@ -17406,13 +19066,16 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
             # background*, not from the polygon median - the median is dragged
             # towards the lettering by the lettering itself, which used to hide
             # a soft glow just under it and leave the glow behind as a ghost.
-            background_level = _local_line_background_level(gray, line, median)
-            if median >= 138:
-                weak_foreground = roi_gray <= min(252.0, background_level - 3.0)
-            elif median <= 118:
-                weak_foreground = roi_gray >= max(3.0, background_level + 3.0)
+            if bimodal_dark_ink:
+                weak_foreground = (blackhat >= 6) & (roi_gray <= 135)
             else:
-                weak_foreground = (blackhat >= 4) | (tophat >= 4)
+                background_level = _local_line_background_level(gray, line, median)
+                if median >= 138 and not bright_on_light:
+                    weak_foreground = roi_gray <= min(252.0, background_level - 3.0)
+                elif median <= 118 or bright_on_light:
+                    weak_foreground = roi_gray >= max(3.0, background_level + 3.0)
+                else:
+                    weak_foreground = (blackhat >= 4) | (tophat >= 4)
             # Glyph pixels do not stop at the OCR quadrilateral: a full stop or a
             # descender routinely pokes a couple of pixels past it, and clipping
             # the halo to the polygon leaves that sliver behind as a ghost.  The
@@ -17425,7 +19088,7 @@ def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
             # carries an outline and a soft glow several pixels wide.  A fixed
             # 3px support left that glow behind as a ghost on large text, so the
             # support radius follows the observed line height instead.
-            support_radius = max(3, min(16, int(round(h * 0.10))))
+            support_radius = max(3, min(16, int(round(h_eff * 0.10))))
             support = cv2.dilate(
                 selected,
                 cv2.getStructuringElement(
@@ -17868,85 +19531,227 @@ def _local_background_flatness(img_bgr, mask, *, ring_radius=None):
 
 
 def _detached_light_text_components_mask(img_bgr, group, source_mask):
-    """Recover isolated bright glyphs beside OCR lines on a uniform dark region."""
+    """Recover isolated bright glyphs beside OCR lines on a uniform dark or dark-screen region."""
     metrics = getattr(group, "background_metrics", {}) or {}
     dark_context = _proven_uniform_dark_region(metrics)
+    dark_screen_fallback = bool(
+        not dark_context
+        and str(metrics.get("local_background_polarity") or "") == "light_text_on_dark_bg"
+        and (
+            float(metrics.get("brightness_mean") or 255.0) <= 195.0
+            or float(metrics.get("context_dark_pixel_ratio") or 0.0) >= 0.10
+        )
+    )
     empty = np.zeros(source_mask.shape, dtype=np.uint8)
-    if not dark_context or not np.any(source_mask):
+    if (not dark_context and not dark_screen_fallback) or not np.any(source_mask):
         return empty, {
             "detached_text_components": 0,
             "detached_text_pixels": 0,
         }
 
-    line_heights = [line.box[3] for line in group.lines if line.box[3] > 0]
+    line_heights = [_line_true_height(line) for line in group.lines if line.box[3] > 0]
     median_height = float(np.median(line_heights)) if line_heights else group.box[3]
     horizontal_radius = max(16, min(64, int(median_height * 1.25)))
     vertical_radius = max(6, min(18, int(median_height * 0.42)))
-    near = cv2.dilate(
-        source_mask,
-        np.ones(
-            (vertical_radius * 2 + 1, horizontal_radius * 2 + 1),
-            np.uint8,
-        ),
-        iterations=1,
-    )
+    img_h, img_w = img_bgr.shape[:2]
+
+    if dark_screen_fallback:
+        gx0, gy0, gw0, gh0 = (int(v) for v in group.box)
+        x = max(0, gx0 - 4)
+        y = max(0, gy0 - 4)
+        w = min(img_w - x, gw0 + 8)
+        h = min(img_h - y, gh0 + 8)
+        if w < 4 or h < 4:
+            return empty, {"detached_text_components": 0, "detached_text_pixels": 0}
+        hop_v = max(vertical_radius, min(32, int(median_height * 0.65)))
+        hop_h = max(horizontal_radius, min(84, int(median_height * 1.45)))
+        rx0 = max(0, x - hop_h - 8)
+        ry0 = max(0, y - hop_v - 8)
+        rx1 = min(img_w, x + w + hop_h + 8)
+        ry1 = min(img_h, y + h + hop_v + 8)
+        gray_roi = cv2.cvtColor(img_bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
+        src_roi = source_mask[ry0:ry1, rx0:rx1]
+        lx, ly = x - rx0, y - ry0
+        roi_g = gray_roi[ly : ly + h, lx : lx + w]
+        # Local morphological open estimates the smooth dark/gradient backdrop so
+        # bright glyphs stand out on both dark purple and misty faded zones.
+        k_size = max(15, min(31, int(round(median_height * 0.45)) | 1))
+        bg_est = cv2.morphologyEx(
+            roi_g,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size)),
+        )
+        diff = roi_g.astype(np.int16) - bg_est.astype(np.int16)
+        # Recover low-contrast bright strokes directly inside owned OCR line polygons
+        # (e.g. faint white text over a misty gradient at the bottom of a dark card).
+        owned_poly = np.zeros_like(src_roi)
+        for ln in _cleanup_lines_for_group(group):
+            poly = np.asarray(getattr(ln, "polygon", None), dtype=np.int32)
+            if poly.ndim == 2 and poly.shape[0] >= 3:
+                shifted = poly - np.array([[rx0, ry0]], dtype=np.int32)
+                cv2.fillPoly(owned_poly, [shifted], 255)
+        owned_box = owned_poly[ly : ly + h, lx : lx + w] > 0
+        bright_roi = np.zeros_like(src_roi)
+        bright_roi[ly : ly + h, lx : lx + w] = (
+            ((roi_g >= 155) & (diff >= 30))
+            | ((roi_g >= 205) & (diff >= 16))
+            | (owned_box & (roi_g >= 145) & (diff >= 12))
+        ).astype(np.uint8) * 255
+        rh, rw = bright_roi.shape
+        for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+            ny0, ny1 = max(0, ny - 3 - ry0), min(rh, ny + nh + 3 - ry0)
+            nx0, nx1 = max(0, nx - 3 - rx0), min(rw, nx + nw + 3 - rx0)
+            if ny1 > ny0 and nx1 > nx0:
+                bright_roi[ny0:ny1, nx0:nx1] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(bright_roi, 8)
+        missing = src_roi == 0
+        area = stats[:, cv2.CC_STAT_AREA]
+        width = stats[:, cv2.CC_STAT_WIDTH]
+        height = stats[:, cv2.CC_STAT_HEIGHT]
+        max_area = max(1600, int(gw0 * gh0 * 0.04))
+        max_w = max(24, int(median_height * 1.35))
+        max_h = max(28, int(median_height * 1.35))
+        valid_shape = (
+            (area >= 2)
+            & (area <= max_area)
+            & (width >= 1)
+            & (width <= max_w)
+            & (height >= 3)
+            & (height <= max_h)
+        )
+        in_owned = np.bincount(labels[missing & (owned_poly > 0)], minlength=count) > 0
+
+        def _locally_smooth_backdrop(lbl, *, allow_faded: bool = False):
+            cx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            cy = int(stats[lbl, cv2.CC_STAT_TOP])
+            cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            px0, py0 = max(0, cx - 5), max(0, cy - 5)
+            px1, py1 = min(rw, cx + cw + 5), min(rh, cy + ch + 5)
+            patch_g = gray_roi[py0:py1, px0:px1]
+            patch_b = bright_roi[py0:py1, px0:px1] == 0
+            bg_px = int(np.count_nonzero(patch_b))
+            if bg_px < 12:
+                return False
+            bg_vals = patch_g[patch_b].astype(np.float32)
+            med_g = float(np.median(bg_vals))
+            mad_g = float(np.median(np.abs(bg_vals - med_g))) * 1.4826
+            # Skip components touching a bright art line continuing past group.box
+            if cx <= lx + 1 or cy <= ly + 1 or cx + cw >= lx + w - 1 or cy + ch >= ly + h - 1:
+                return False
+            max_med = 238.0 if allow_faded else 220.0
+            return mad_g <= 24.0 and med_g <= max_med
+
+        screen_keep = np.zeros(count, dtype=bool)
+        for lbl in np.flatnonzero(in_owned & valid_shape):
+            if lbl > 0 and _locally_smooth_backdrop(int(lbl), allow_faded=True):
+                screen_keep[lbl] = True
+        seed_mask = cv2.bitwise_or(src_roi, (screen_keep[labels]).astype(np.uint8) * 255)
+        hop_kernel = np.ones((hop_v * 2 + 1, hop_h * 2 + 1), np.uint8)
+        for _ in range(8):
+            hop_near = cv2.dilate(seed_mask, hop_kernel, iterations=1)
+            hop_touches = np.bincount(labels[missing & (hop_near > 0)], minlength=count) > 0
+            cands = np.flatnonzero(hop_touches & valid_shape & ~screen_keep)
+            added_any = False
+            for lbl in cands:
+                if lbl > 0 and _locally_smooth_backdrop(int(lbl)):
+                    screen_keep[lbl] = True
+                    added_any = True
+            if not added_any:
+                break
+            seed_mask = cv2.bitwise_or(src_roi, (screen_keep[labels]).astype(np.uint8) * 255)
+        screen_keep[0] = False
+        components = int(np.count_nonzero(screen_keep))
+        if components:
+            sel_roi = np.zeros_like(src_roi)
+            sel_roi[screen_keep[labels] & missing] = 255
+            sel_roi = cv2.dilate(sel_roi, np.ones((3, 3), np.uint8), iterations=1)
+            empty[ry0:ry1, rx0:rx1] = sel_roi
+            return empty, {
+                "detached_text_components": int(components),
+                "detached_text_pixels": int(np.count_nonzero(sel_roi)),
+            }
+        return empty, {"detached_text_components": 0, "detached_text_pixels": 0}
 
     sx, sy, sw, sh = _safe_draw_box(group.box, img_bgr.shape, group)
     pad_y = max(10, int(median_height * 0.85))
     pad_x = max(8, int(median_height * 0.45))
     x = max(0, sx - pad_x)
     y = max(0, sy - pad_y)
-    w = min(img_bgr.shape[1] - x, sw + 2 * pad_x)
-    h = min(img_bgr.shape[0] - y, sh + 2 * pad_y)
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    bright = np.zeros_like(source_mask)
-    bright[y : y + h, x : x + w] = (
-        gray[y : y + h, x : x + w] >= 178
+    w = min(img_w - x, sw + 2 * pad_x)
+    h = min(img_h - y, sh + 2 * pad_y)
+    reach = int(2 * median_height)
+    rx_pad = max(horizontal_radius, reach) + 8
+    ry_pad = max(vertical_radius, reach) + 8
+    rx0, ry0 = max(0, x - rx_pad), max(0, y - ry_pad)
+    rx1, ry1 = min(img_w, x + w + rx_pad), min(img_h, y + h + ry_pad)
+    gray_roi = cv2.cvtColor(img_bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
+    src_roi = source_mask[ry0:ry1, rx0:rx1]
+    near_roi = cv2.dilate(
+        src_roi,
+        np.ones((vertical_radius * 2 + 1, horizontal_radius * 2 + 1), np.uint8),
+        iterations=1,
+    )
+    lx, ly = x - rx0, y - ry0
+    bright_roi = np.zeros_like(src_roi)
+    bright_roi[ly : ly + h, lx : lx + w] = (
+        gray_roi[ly : ly + h, lx : lx + w] >= 178
     ).astype(np.uint8) * 255
+    rh, rw = bright_roi.shape
     for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
-        bright[max(0, ny - 2):min(bright.shape[0], ny + nh + 2),
-               max(0, nx - 2):min(bright.shape[1], nx + nw + 2)] = 0
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
-    selected = np.zeros_like(source_mask)
+        ny0, ny1 = max(0, ny - 2 - ry0), min(rh, ny + nh + 2 - ry0)
+        nx0, nx1 = max(0, nx - 2 - rx0), min(rw, nx + nw + 2 - rx0)
+        if ny1 > ny0 and nx1 > nx0:
+            bright_roi[ny0:ny1, nx0:nx1] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(bright_roi, 8)
+    sel_roi = np.zeros_like(src_roi)
     components = 0
+    wy1, wy2 = max(0, ly - reach), min(rh, ly + h + reach)
+    wx1, wx2 = max(0, lx - reach), min(rw, lx + w + reach)
+    wide_labels = None
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
         width = int(stats[label, cv2.CC_STAT_WIDTH])
         height = int(stats[label, cv2.CC_STAT_HEIGHT])
-        component = labels == label
-        if not np.any(component & (near > 0)):
-            continue
-        missing_component = component & (source_mask == 0)
-        if not np.any(missing_component):
-            continue
         if not (
             2 <= area <= max(1600, int(group.box[2] * group.box[3] * 0.08))
             and 1 <= width <= max(18, int(median_height * 1.2))
             and 3 <= height <= max(24, int(median_height * 1.35))
         ):
             continue
+        component = labels == label
+        if not np.any(component & (near_roi > 0)):
+            continue
+        missing_component = component & (src_roi == 0)
+        if not np.any(missing_component):
+            continue
         # A bright art line clipped by the box looks like a detached glyph; on the
         # full page it keeps going (a white "/" beside "*ding*").
-        reach = int(2 * median_height)
-        wy1, wy2 = max(0, y - reach), min(gray.shape[0], y + h + reach)
-        wx1, wx2 = max(0, x - reach), min(gray.shape[1], x + w + reach)
-        wide_count, wide_labels = cv2.connectedComponents((gray[wy1:wy2, wx1:wx2] >= 178).astype(np.uint8), connectivity=8)
+        if wide_labels is None:
+            _, wide_labels = cv2.connectedComponents(
+                (gray_roi[wy1:wy2, wx1:wx2] >= 178).astype(np.uint8), connectivity=8
+            )
         cys, cxs = np.nonzero(component)
         seeds = np.unique(wide_labels[cys - wy1, cxs - wx1])
         seeds = seeds[seeds > 0]
         if seeds.size:
             connected = np.isin(wide_labels, seeds)
             in_box = np.zeros(connected.shape, dtype=bool)
-            in_box[y - wy1:y + h - wy1, x - wx1:x + w - wx1] = True
+            in_box[ly - wy1:ly + h - wy1, lx - wx1:lx + w - wx1] = True
             if np.count_nonzero(connected & ~in_box) >= 0.3 * np.count_nonzero(connected):
                 continue
-        selected[missing_component] = 255
+        sel_roi[missing_component] = 255
         components += 1
-    if np.any(selected):
-        selected = cv2.dilate(selected, np.ones((3, 3), np.uint8), iterations=1)
-    return selected, {
+    if np.any(sel_roi):
+        sel_roi = cv2.dilate(sel_roi, np.ones((3, 3), np.uint8), iterations=1)
+        empty[ry0:ry1, rx0:rx1] = sel_roi
+        return empty, {
+            "detached_text_components": int(components),
+            "detached_text_pixels": int(np.count_nonzero(sel_roi)),
+        }
+    return empty, {
         "detached_text_components": int(components),
-        "detached_text_pixels": int(np.count_nonzero(selected)),
+        "detached_text_pixels": 0,
     }
 
 
@@ -18066,56 +19871,75 @@ def _detached_dark_text_components_mask(img_bgr, group, source_mask):
         or metrics.get("strongly_uniform_white")
         or _proven_light_cleanup_region(metrics)
     )
+    light_screen_fallback = bool(
+        not uniform_light
+        and str(metrics.get("local_background_polarity") or "") == "dark_text_on_light_bg"
+        and float(metrics.get("brightness_mean") or 0.0) >= 185.0
+        and float(metrics.get("white_pixel_ratio") or 0.0) >= 0.45
+        and float(metrics.get("saturation_mean") or 99.0) <= 35.0
+    )
     empty = np.zeros(source_mask.shape, dtype=np.uint8)
-    if not uniform_light or not np.any(source_mask):
+    if (not uniform_light and not light_screen_fallback) or not np.any(source_mask):
         return empty, {
             "detached_dark_text_components": 0,
             "detached_dark_text_pixels": 0,
         }
 
-    line_heights = [line.box[3] for line in group.lines if line.box[3] > 0]
+    line_heights = [_line_true_height(line) for line in group.lines if line.box[3] > 0]
     median_height = float(np.median(line_heights)) if line_heights else group.box[3]
     horizontal_radius = max(12, min(48, int(median_height * 0.8)))
     vertical_radius = max(3, min(12, int(median_height * 0.22)))
-    near = cv2.dilate(
-        source_mask,
-        np.ones(
-            (vertical_radius * 2 + 1, horizontal_radius * 2 + 1),
-            np.uint8,
-        ),
-        iterations=1,
-    )
+    img_h, img_w = img_bgr.shape[:2]
     sx, sy, sw, sh = _safe_draw_box(group.box, img_bgr.shape, group)
     if has_enclosure:
         pad_y = max(12, int(median_height * 0.95))
         pad_x = max(18, int(max(median_height * 1.35, sw * 0.28)))
         x = max(0, sx - pad_x)
         y = max(0, sy - pad_y)
-        w = min(img_bgr.shape[1] - x, sw + 2 * pad_x)
-        h = min(img_bgr.shape[0] - y, sh + 2 * pad_y)
+        w = min(img_w - x, sw + 2 * pad_x)
+        h = min(img_h - y, sh + 2 * pad_y)
     else:
         x, y, w, h = sx, sy, sw, sh
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    dark = np.zeros_like(source_mask)
-    dark[y : y + h, x : x + w] = (
-        (gray[y : y + h, x : x + w] <= 190)
-        & (hsv[y : y + h, x : x + w, 1] <= 80)
+
+    encl_v = max(12, min(42, int(median_height * 0.95)))
+    encl_h = max(20, min(72, int(max(median_height * 1.5, sw * 0.25))))
+    rx_pad = max(horizontal_radius, encl_h if has_enclosure else 0, 7) + 8
+    ry_pad = max(vertical_radius, encl_v if has_enclosure else 0, 7) + 8
+    rx0, ry0 = max(0, x - rx_pad), max(0, y - ry_pad)
+    rx1, ry1 = min(img_w, x + w + rx_pad), min(img_h, y + h + ry_pad)
+    img_roi = img_bgr[ry0:ry1, rx0:rx1]
+    src_roi = source_mask[ry0:ry1, rx0:rx1]
+    near_kernel = np.ones((vertical_radius * 2 + 1, horizontal_radius * 2 + 1), np.uint8)
+    near_roi = cv2.dilate(src_roi, near_kernel, iterations=1)
+    gray_roi = cv2.cvtColor(img_roi, cv2.COLOR_BGR2GRAY)
+    hsv_roi = cv2.cvtColor(img_roi, cv2.COLOR_BGR2HSV)
+    lx, ly = x - rx0, y - ry0
+    dark_roi = np.zeros_like(src_roi)
+    dark_roi[ly : ly + h, lx : lx + w] = (
+        (gray_roi[ly : ly + h, lx : lx + w] <= 190)
+        & (
+            (hsv_roi[ly : ly + h, lx : lx + w, 1] <= 80)
+            | (gray_roi[ly : ly + h, lx : lx + w] <= 75)
+        )
     ).astype(np.uint8) * 255
+    rh, rw = dark_roi.shape
     for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
-        dark[max(0, ny - 3):min(dark.shape[0], ny + nh + 3),
-             max(0, nx - 3):min(dark.shape[1], nx + nw + 3)] = 0
+        ny0, ny1 = max(0, ny - 3 - ry0), min(rh, ny + nh + 3 - ry0)
+        nx0, nx1 = max(0, nx - 3 - rx0), min(rw, nx + nw + 3 - rx0)
+        if ny1 > ny0 and nx1 > nx0:
+            dark_roi[ny0:ny1, nx0:nx1] = 0
+    encl_roi = None
     safe_encl = None
     if has_enclosure:
-        safe_encl = cv2.erode(enclosure.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-        dark[~safe_encl] = 0
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, 8)
-    selected = np.zeros_like(source_mask)
+        encl_roi = enclosure[ry0:ry1, rx0:rx1]
+        safe_encl = cv2.erode(encl_roi.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        dark_roi[~safe_encl] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark_roi, 8)
     max_area = max(1800, int(group.box[2] * group.box[3] * 0.08))
-    missing = source_mask == 0
+    missing = src_roi == 0
     # Components with a missing pixel near the source mask, counted in one pass
-    # (a per-label full-page comparison cost seconds on tall pages).
-    touches = np.bincount(labels[missing & (near > 0)], minlength=count) > 0
+    # strictly inside the padded ROI.
+    touches = np.bincount(labels[missing & (near_roi > 0)], minlength=count) > 0
     area = stats[:, cv2.CC_STAT_AREA]
     width = stats[:, cv2.CC_STAT_WIDTH]
     height = stats[:, cv2.CC_STAT_HEIGHT]
@@ -18131,35 +19955,87 @@ def _detached_dark_text_components_mask(img_bgr, group, source_mask):
     )
     keep = touches & valid_shape
     keep[0] = False
+    if light_screen_fallback or (uniform_light and not has_enclosure):
+        # On a light screen/card (not a single closed white balloon), verify each
+        # detached candidate sits on a locally clean light surface (not textured art),
+        # and chain hops inside group.box for tilted/missed word tails.
+        gx0, gy0, gw0, gh0 = (int(v) for v in group.box)
+        in_group_box = (
+            (stats[:, cv2.CC_STAT_LEFT] >= max(0, gx0 - 4 - rx0))
+            & (stats[:, cv2.CC_STAT_TOP] >= max(0, gy0 - 4 - ry0))
+            & (stats[:, cv2.CC_STAT_LEFT] + width <= min(rw, gx0 + gw0 + 4 - rx0))
+            & (stats[:, cv2.CC_STAT_TOP] + height <= min(rh, gy0 + gh0 + 4 - ry0))
+        )
+        valid_screen = valid_shape & in_group_box & (height <= max(24, int(median_height * 1.25)))
+        def _locally_light_component(lbl):
+            cx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            cy = int(stats[lbl, cv2.CC_STAT_TOP])
+            cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            px0, py0 = max(0, cx - 5), max(0, cy - 5)
+            px1, py1 = min(rw, cx + cw + 5), min(rh, cy + ch + 5)
+            patch_g = gray_roi[py0:py1, px0:px1]
+            patch_s = hsv_roi[py0:py1, px0:px1, 1]
+            non_comp = labels[py0:py1, px0:px1] != lbl
+            light_bg = non_comp & (patch_g > 190)
+            non_comp_px = int(np.count_nonzero(non_comp))
+            light_px = int(np.count_nonzero(light_bg))
+            if light_px < 12 or (light_px / max(1.0, float(non_comp_px))) < 0.50:
+                return False
+            bg_vals = patch_g[light_bg].astype(np.float32)
+            bg_sat = patch_s[light_bg]
+            med_g = float(np.median(bg_vals))
+            mad_g = float(np.median(np.abs(bg_vals - med_g))) * 1.4826
+            return (
+                med_g >= 200.0
+                and float(np.median(bg_sat)) <= 40.0
+                and mad_g <= 18.0
+            )
+        screen_keep = keep.copy() if uniform_light else np.zeros_like(keep)
+        seed_mask = cv2.bitwise_or(src_roi, (screen_keep[labels]).astype(np.uint8) * 255)
+        for _ in range(8):
+            hop_near = cv2.dilate(seed_mask, near_kernel, iterations=1)
+            hop_touches = np.bincount(labels[missing & (hop_near > 0)], minlength=count) > 0
+            cands = np.flatnonzero(hop_touches & valid_screen & ~screen_keep)
+            added_any = False
+            for lbl in cands:
+                if lbl > 0 and _locally_light_component(int(lbl)):
+                    screen_keep[lbl] = True
+                    added_any = True
+            if not added_any:
+                break
+            seed_mask = cv2.bitwise_or(src_roi, (screen_keep[labels]).astype(np.uint8) * 255)
+        keep = screen_keep
     if has_enclosure:
         # Inside a closed white balloon eroded away from its border, chain one more
         # hop so an omitted middle row or side word is cleaned completely.
-        encl_v = max(12, min(42, int(median_height * 0.95)))
-        encl_h = max(20, min(72, int(max(median_height * 1.5, sw * 0.25))))
-        seed_mask = cv2.bitwise_or(source_mask, (keep[labels]).astype(np.uint8) * 255)
+        seed_mask = cv2.bitwise_or(src_roi, (keep[labels]).astype(np.uint8) * 255)
+        encl_kernel = np.ones((encl_v * 2 + 1, encl_h * 2 + 1), np.uint8)
         for _ in range(2):
-            encl_near = cv2.dilate(
-                seed_mask,
-                np.ones((encl_v * 2 + 1, encl_h * 2 + 1), np.uint8),
-                iterations=1,
-            )
+            encl_near = cv2.dilate(seed_mask, encl_kernel, iterations=1)
             hop_touches = np.bincount(labels[missing & (encl_near > 0)], minlength=count) > 0
             new_keep = (keep | (hop_touches & valid_shape))
             new_keep[0] = False
             if np.array_equal(new_keep, keep):
                 break
             keep = new_keep
-            seed_mask = cv2.bitwise_or(source_mask, (keep[labels]).astype(np.uint8) * 255)
+            seed_mask = cv2.bitwise_or(src_roi, (keep[labels]).astype(np.uint8) * 255)
     components = int(np.count_nonzero(keep))
     if components:
-        selected[keep[labels] & missing] = 255
-    if np.any(selected):
-        selected = cv2.dilate(selected, np.ones((3, 3), np.uint8), iterations=1)
-        if safe_encl is not None:
-            selected[~enclosure] = 0
-    return selected, {
+        sel_roi = np.zeros_like(src_roi)
+        sel_roi[keep[labels] & missing] = 255
+        if np.any(sel_roi):
+            sel_roi = cv2.dilate(sel_roi, np.ones((3, 3), np.uint8), iterations=1)
+            if safe_encl is not None:
+                sel_roi[~encl_roi] = 0
+            empty[ry0:ry1, rx0:rx1] = sel_roi
+            return empty, {
+                "detached_dark_text_components": int(components),
+                "detached_dark_text_pixels": int(np.count_nonzero(sel_roi)),
+            }
+    return empty, {
         "detached_dark_text_components": int(components),
-        "detached_dark_text_pixels": int(np.count_nonzero(selected)),
+        "detached_dark_text_pixels": 0,
     }
 
 
@@ -18213,6 +20089,11 @@ def _classic_fill_is_trivially_safe(group):
         and std <= _TRIVIAL_FILL_MAX_LUMINANCE_STD
     ):
         return True
+    fill_source = metrics.get("cleanup_fill_source")
+    if fill_source in {"harmonic_boundary_fill", "white_enclosure_paper_median"}:
+        return True
+    if fill_source == "local_ring_median" and isinstance(std, (int, float)) and std <= 9.0:
+        return True
     return bool(
         str(getattr(group, "background_type", "") or "") in {"white_balloon", "narration_box"}
         and metrics.get("uniform_light")
@@ -18223,6 +20104,7 @@ def _classic_fill_is_trivially_safe(group):
 def _apply_cleanup_mask(current_bgr, original_bgr, group, cleanup_mask, strategy="primary",
                         accepted_candidate=None):
     group.fill_alternatives = []
+    group.fill_choice = None
     group._fill_source_bgr = original_bgr
     if (isinstance(accepted_candidate, np.ndarray)
             and accepted_candidate.shape == current_bgr.shape
@@ -18267,7 +20149,12 @@ def _apply_cleanup_mask(current_bgr, original_bgr, group, cleanup_mask, strategy
             learned = _learned_texture_fill(current_bgr, group, cleanup_mask, strategy, force=True)
     result = learned if classic is None else classic
     surface = None
-    if config.CLEAN_SURFACE_FILL and strategy != "lama_large":
+    if (
+        config.CLEAN_SURFACE_FILL
+        and strategy != "lama_large"
+        and not _inside_white_enclosure(current_bgr, group, cleanup_mask)
+        and not _classic_fill_is_trivially_safe(group)
+    ):
         surface, surface_metrics = _surface_fill(current_bgr, cleanup_mask, group)
         group.surface_fill = surface_metrics
     options = {name: candidate for name, candidate in
@@ -18306,6 +20193,8 @@ def _apply_cleanup_mask(current_bgr, original_bgr, group, cleanup_mask, strategy
         if isinstance(getattr(group, "background_metrics", None), dict) and chosen == "classic":
             group.background_metrics["cleanup_fill_source"] = group.background_metrics.get(
                 "cleanup_fill_source_classic", group.background_metrics.get("cleanup_fill_source"))
+    elif len(options) == 1:
+        group.fill_choice = {"chosen": next(iter(options))}
     # Whichever candidate won (the learned fill often does: it scores better on texture), glow
     # residue on a flat near-black backdrop goes back to black, inside the authorised mask only.
     result = _flatten_dark_backdrop_residue(
@@ -18440,11 +20329,13 @@ def _fill_consistency_parts_full(source_bgr, candidate_bgr, cleanup_mask):
     and not connected to such pixels just outside the mask;
     and the fine-detail (|Laplacian|) energy ratio inside vs ring, log-scaled.
     """
-    mask = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
-    if not np.any(mask):
+    roi = _mask_roi(cleanup_mask, 256)
+    if roi is None:
         return {}
-    gray = cv2.cvtColor(candidate_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    source = cv2.cvtColor(source_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    ys_sl, xs_sl = roi
+    mask = (np.asarray(cleanup_mask)[ys_sl, xs_sl] > 0).astype(np.uint8)
+    gray = cv2.cvtColor(np.asarray(candidate_bgr)[ys_sl, xs_sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    source = cv2.cvtColor(np.asarray(source_bgr)[ys_sl, xs_sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
     inside = mask > 0
     ring = (cv2.dilate(mask, np.ones((17, 17), np.uint8)) > 0) & ~(cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0)
     if np.count_nonzero(ring) < 30:
@@ -18529,8 +20420,10 @@ def _screentone_lattice(gray, valid, min_period=3, max_period=24):
         return None
 
     def autocorr(a):
-        f = np.fft.rfft2(a, s=(2 * a.shape[0], 2 * a.shape[1]))
-        return np.fft.irfft2(f * np.conj(f))[:a.shape[0], :a.shape[1]]
+        opt_h = cv2.getOptimalDFTSize(2 * a.shape[0])
+        opt_w = cv2.getOptimalDFTSize(2 * a.shape[1])
+        f = np.fft.rfft2(a, s=(opt_h, opt_w))
+        return np.fft.irfft2(f * np.conj(f), s=(opt_h, opt_w))[:a.shape[0], :a.shape[1]]
 
     num, den = autocorr(hp), autocorr(weight)
     shape = num.shape
@@ -18575,17 +20468,13 @@ def _screentone_lattice(gray, valid, min_period=3, max_period=24):
 
 def _screentone_around(current_bgr, cleanup_mask, region=None, boxes=()):
     """Whether the art around the mask is a periodic halftone screen."""
-    mask = np.asarray(cleanup_mask) > 0
-    if not np.any(mask):
+    y1, y2, x1, x2 = _mask_bbox_bounds(cleanup_mask, pad=48)
+    if y2 <= y1 or x2 <= x1:
         return False
-    height, width = mask.shape
-    ys, xs = np.nonzero(mask)
-    pad = 48
-    y1, y2 = max(0, ys.min() - pad), min(height, ys.max() + pad + 1)
-    x1, x2 = max(0, xs.min() - pad), min(width, xs.max() + pad + 1)
+    mask_roi = np.asarray(cleanup_mask)[y1:y2, x1:x2] > 0
     # Measure the screen outside the whole text block: the gaps between letters hold
     # anti-alias remnants that would break the periodicity.
-    valid = ~(cv2.dilate(mask[y1:y2, x1:x2].astype(np.uint8), np.ones((15, 15), np.uint8)) > 0)
+    valid = ~(cv2.dilate(mask_roi.view(np.uint8), np.ones((15, 15), np.uint8)) > 0)
     for bx, by, bw, bh in boxes:  # the lettering's own outline/glow is not the screen
         margin = max(3, int(round(0.3 * bh)))
         valid[max(0, by - margin - y1):max(0, by + bh + margin - y1),
@@ -18597,17 +20486,76 @@ def _screentone_around(current_bgr, cleanup_mask, region=None, boxes=()):
 
 
 
+def _white_enclosure_local_roi(enclosure, group):
+    """Restrict a shared/large enclosure to the local region around group.box, excluding neighbors."""
+    local = enclosure.astype(bool).copy()
+    box = getattr(group, "box", None)
+    if box and len(box) == 4:
+        gx, gy, gw, gh = (int(v) for v in box)
+        pad = max(24, int(round(0.35 * max(1, min(gw, gh)))))
+        y0 = max(0, gy - pad)
+        y1 = min(local.shape[0], gy + gh + pad)
+        x0 = max(0, gx - pad)
+        x1 = min(local.shape[1], gx + gw + pad)
+        roi = np.zeros_like(local, dtype=bool)
+        roi[y0:y1, x0:x1] = True
+        cropped = local & roi
+        if np.count_nonzero(cropped) >= 64:
+            local = cropped
+    for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+        local[max(0, ny - 2):min(local.shape[0], ny + nh + 2),
+              max(0, nx - 2):min(local.shape[1], nx + nw + 2)] = False
+    return local
+
+
 def _inside_white_enclosure(image_bgr, group, cleanup_mask):
     """Whether the mask sits in a closed balloon whose visible interior is plain white."""
     enclosure = getattr(group, "light_enclosure_interior", None)
-    mask = np.asarray(cleanup_mask) > 0
-    if not isinstance(enclosure, np.ndarray) or enclosure.shape != mask.shape:
+    mask_arr = np.asarray(cleanup_mask)
+    if not isinstance(enclosure, np.ndarray) or enclosure.shape != mask_arr.shape[:2]:
         return False
-    if np.count_nonzero(mask & ~enclosure) > 0.05 * max(1, np.count_nonzero(mask)):
+    y0, y1, x0, x1 = _mask_bbox_bounds(mask_arr, pad=32)
+    if y1 <= y0 or x1 <= x0:
         return False
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    visible = gray[enclosure & ~(cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)]
-    return bool(visible.size and np.median(visible) >= 232 and np.percentile(visible, 15) >= 210)
+    h, w = mask_arr.shape[:2]
+    box = getattr(group, "box", None)
+    if box and len(box) == 4:
+        gx, gy, gw, gh = (int(v) for v in box)
+        bpad = max(24, int(round(0.35 * max(1, min(gw, gh)))))
+        y0 = max(0, min(y0, gy - bpad))
+        y1 = min(h, max(y1, gy + gh + bpad))
+        x0 = max(0, min(x0, gx - bpad))
+        x1 = min(w, max(x1, gx + gw + bpad))
+    mask_roi = mask_arr[y0:y1, x0:x1] > 0
+    enc_roi = enclosure[y0:y1, x0:x1].astype(bool)
+    mask_px = int(np.count_nonzero(mask_roi))
+    if np.count_nonzero(mask_roi & ~enc_roi) > 0.05 * max(1, mask_px):
+        return False
+    gray_roi = cv2.cvtColor(image_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    dilated_mask = cv2.dilate(mask_roi.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    local_enc = enc_roi.copy()
+    if box and len(box) == 4:
+        gx, gy, gw, gh = (int(v) for v in box)
+        bpad = max(24, int(round(0.35 * max(1, min(gw, gh)))))
+        ly0, ly1 = max(0, gy - bpad - y0), min(y1 - y0, gy + gh + bpad - y0)
+        lx0, lx1 = max(0, gx - bpad - x0), min(x1 - x0, gx + gw + bpad - x0)
+        box_mask = np.zeros_like(local_enc, dtype=bool)
+        box_mask[ly0:ly1, lx0:lx1] = True
+        cropped = local_enc & box_mask
+        if np.count_nonzero(cropped) >= 64:
+            local_enc = cropped
+    for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+        local_enc[
+            max(0, ny - 2 - y0):min(y1 - y0, ny + nh + 2 - y0),
+            max(0, nx - 2 - x0):min(x1 - x0, nx + nw + 2 - x0),
+        ] = False
+    visible = gray_roi[local_enc & ~dilated_mask]
+    if visible.size < 16:
+        visible = gray_roi[enc_roi & ~dilated_mask]
+    if visible.size >= 16:
+        return bool(np.median(visible) >= 232 and np.percentile(visible, 25) >= 210)
+    bright_enc = gray_roi[enc_roi & (gray_roi >= 200)]
+    return bool(bright_enc.size >= 24 and np.median(bright_enc) >= 232)
 
 _LEARNED_FILL_CACHE = {}
 _LEARNED_FILL_CACHE_LOCK = threading.Lock()
@@ -18736,11 +20684,15 @@ def _record_fill_extension(group, grown, mask_u8):
     """
     if group is None:
         return
-    extra = (np.asarray(grown) > 0) & (np.asarray(mask_u8) == 0)
+    grown_arr = np.asarray(grown)
+    mask_arr = np.asarray(mask_u8)
+    roi = _mask_roi(grown_arr, 0)
     previous = getattr(group, "authorized_fill_extension", None)
-    if isinstance(previous, np.ndarray) and previous.shape == extra.shape:
-        extra = extra | previous
-    group.authorized_fill_extension = extra
+    if not (isinstance(previous, np.ndarray) and previous.shape == grown_arr.shape[:2]):
+        previous = np.zeros(grown_arr.shape[:2], dtype=bool)
+    if roi is not None:
+        previous[roi] |= (grown_arr[roi] > 0) & (mask_arr[roi] == 0)
+    group.authorized_fill_extension = previous
 
 
 def _grown_fill_mask(group, cleanup_mask):
@@ -18755,16 +20707,24 @@ def _grown_fill_mask(group, cleanup_mask):
     if layers is not None and np.array_equal(np.asarray(cleanup_mask), layers.authorized):
         return (layers.authorized > 0).astype(np.uint8)
     mask_u8 = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
-    grown = cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    roi = _mask_roi(mask_u8, 4)
+    if roi is None:
+        return mask_u8
+    grown = np.zeros_like(mask_u8)
+    grown[roi] = cv2.dilate(mask_u8[roi], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     residue = _outline_residue_mask(group, mask_u8)
     if residue is not None:
-        grown[residue] = 1
-    protect = getattr(group, "structure_protect_mask", None)
-    if isinstance(protect, np.ndarray) and protect.shape == grown.shape:
-        grown[(protect > 0) & (mask_u8 == 0)] = 0
-    enclosure = getattr(group, "light_enclosure_interior", None)
-    if isinstance(enclosure, np.ndarray) and enclosure.shape == grown.shape:
-        grown[~enclosure.astype(bool) & (mask_u8 == 0)] = 0
+        r_roi = _mask_roi(residue, 0)
+        if r_roi is not None:
+            grown[r_roi][residue[r_roi]] = 1
+    g_roi = _mask_roi(grown, 0)
+    if g_roi is not None:
+        protect = getattr(group, "structure_protect_mask", None)
+        if isinstance(protect, np.ndarray) and protect.shape == grown.shape:
+            grown[g_roi][(protect[g_roi] > 0) & (mask_u8[g_roi] == 0)] = 0
+        enclosure = getattr(group, "light_enclosure_interior", None)
+        if isinstance(enclosure, np.ndarray) and enclosure.shape == grown.shape:
+            grown[g_roi][~enclosure[g_roi].astype(bool) & (mask_u8[g_roi] == 0)] = 0
     _record_fill_extension(group, grown, mask_u8)
     return grown
 
@@ -18916,48 +20876,64 @@ def _learned_inpaint(current_bgr, group, cleanup_mask):
             halo_mask[~enclosure.astype(bool) & (mask_u8 == 0)] = 0
         _record_fill_extension(group, halo_mask, mask_u8)
         mask_u8 = halo_mask
-    ys, xs = np.nonzero(mask_u8)
-    pad = 32
-    y1, y2 = max(0, ys.min() - pad), min(mask_u8.shape[0], ys.max() + pad + 1)
-    x1, x2 = max(0, xs.min() - pad), min(mask_u8.shape[1], xs.max() + pad + 1)
-    inside = mask_u8 > 0
+    if not np.any(mask_u8):
+        return None
+    # Use the backend's own context, including all pixels that influence the cache.
+    x, y, w, h, _ = advanced_art_inpainting._context_crop(mask_u8, current_bgr.shape)
+    crop = (slice(y, y + h), slice(x, x + w))
+    inpaint_bgr = current_bgr[crop]
     enclosure = getattr(group, "light_enclosure_interior", None)
-    enclosure_bool = (
-        enclosure.astype(bool)
-        if isinstance(enclosure, np.ndarray) and enclosure.shape == mask_u8.shape
-        else None
-    )
-    has_enclosure = bool(
-        enclosure_bool is not None
-        and np.count_nonzero(inside & ~enclosure_bool) <= 0.05 * max(1, np.count_nonzero(inside))
-        and np.count_nonzero(enclosure_bool & ~inside) >= 32
-    )
-    inpaint_bgr = current_bgr
+    enclosure_bool = None
+    has_enclosure = False
+    if isinstance(enclosure, np.ndarray) and enclosure.shape == mask_u8.shape:
+        full_inside = mask_u8 > 0
+        full_enclosure = enclosure.astype(bool, copy=False)
+        paper = full_enclosure & ~full_inside
+        has_enclosure = (
+            np.count_nonzero(full_inside & ~full_enclosure) <= 0.05 * np.count_nonzero(full_inside)
+            and np.count_nonzero(paper) >= 32
+        )
+        enclosure_bool = full_enclosure[crop]
+        if has_enclosure:
+            inpaint_bgr = inpaint_bgr.copy()
+            inpaint_bgr[~enclosure_bool] = np.median(current_bgr[paper], axis=0)
+    mask_u8 = mask_u8[crop]
+    inside = mask_u8 > 0
+    # When a straight crossing art line (e.g. panel border) is protected from erasure,
+    # leaving its dark pixels unmasked inside the LaMa input lets LaMa smear dark blobs
+    # outward into the adjacent background. Masking the crossing line ONLY in the LaMa
+    # input keeps the reconstructed background clean, while writing back ONLY `inside`
+    # preserves every protected line pixel untouched and lets `_draw_structure_continuations`
+    # bridge any gaps cleanly.
+    lama_mask_u8 = mask_u8
+    protect_full = getattr(group, "structure_protect_mask", None)
+    if isinstance(protect_full, np.ndarray) and protect_full.shape == current_bgr.shape[:2]:
+        protect_crop = protect_full[crop] > 0
+        if np.any(protect_crop):
+            near_inside = cv2.dilate(mask_u8, np.ones((9, 9), np.uint8)) > 0
+            protect_band = (
+                cv2.dilate(protect_crop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            ) & near_inside
+            if np.any(protect_band):
+                lama_mask_u8 = np.maximum(mask_u8, protect_band.astype(np.uint8))
+    digest = hashlib.sha1(str((h, w)).encode("ascii"))
+    for component in (mask_u8, lama_mask_u8, inpaint_bgr):
+        digest.update(np.ascontiguousarray(component))
     if has_enclosure:
-        # Outside a closed balloon lies its black ink border and external panel art;
-        # paint ~enclosure with the balloon's own paper median so the model never
-        # bleeds dark surrounding panels into a white/light balloon interior.
-        inpaint_bgr = current_bgr.copy()
-        inpaint_bgr[~enclosure_bool] = np.median(
-            current_bgr[enclosure_bool & ~inside], axis=0
-        ).astype(current_bgr.dtype)
-    key = hashlib.sha1(
-        f"{mask_u8.shape}:{y1}:{y2}:{x1}:{x2}:".encode("ascii")
-        + mask_u8[y1:y2, x1:x2].tobytes()
-        + inpaint_bgr[y1:y2, x1:x2].tobytes()
-    ).hexdigest()
+        digest.update(np.ascontiguousarray(enclosure_bool))
+    key = digest.digest()
     cached = _LEARNED_FILL_CACHE.get(key)
     if cached is not None:
         # Only the reconstructed pixels are cached: the rest of the page may have
         # changed since (other groups cleaned), and must never be rolled back.
         group.texture_synthesized = False
         result = current_bgr.copy()
-        result[inside] = cached
+        result[crop][inside] = cached
         return result
     try:
         inpainter = advanced_art_inpainting.get_default_inpainter()
         with _LAMA_INFERENCE_LOCK:
-            cleaned, _telemetry = inpainter.reconstruct(inpaint_bgr, mask_u8 * 255)
+            cleaned, _telemetry = inpainter.reconstruct(inpaint_bgr, lama_mask_u8 * 255)
     except Exception as exc:  # noqa: BLE001 - unavailable model: classic fill, recorded
         group.learned_texture_fill = {"status": "unavailable", "reason": type(exc).__name__}
         return None
@@ -18970,7 +20946,7 @@ def _learned_inpaint(current_bgr, group, cleanup_mask):
     # grey hatching must not be shifted by the difference between the two.
     roi = _mask_roi(mask_u8, 24)  # widest reach: 3 px band + 15 px means
     roi_mask, roi_inside = mask_u8[roi], inside[roi]
-    outer = (cv2.dilate(roi_mask, np.ones((7, 7), np.uint8)) > 0) & ~roi_inside
+    outer = (cv2.dilate(roi_mask, np.ones((7, 7), np.uint8)) > 0) & ~(lama_mask_u8[roi] > 0)
     if has_enclosure:
         encl_outer = outer & enclosure_bool[roi]
         if np.count_nonzero(encl_outer) >= 16:
@@ -19002,7 +20978,7 @@ def _learned_inpaint(current_bgr, group, cleanup_mask):
             _LEARNED_FILL_CACHE.pop(next(iter(_LEARNED_FILL_CACHE)))
         _LEARNED_FILL_CACHE[key] = cleaned[inside].copy()
     result = current_bgr.copy()
-    result[inside] = cleaned[inside]
+    result[crop][inside] = cleaned[inside]
     return result
 
 
@@ -19140,6 +21116,83 @@ def _straight_structure_continuation(original_bgr, cleanup_mask, segment):
     }
 
 
+def _try_white_enclosure_paper_fill(result, original_bgr, group, cleanup_mask, fill_mask, enclosure):
+    """ROI-scoped median paper fill inside a proven white enclosure. Returns True if applied."""
+    h, w = fill_mask.shape[:2]
+    ey0, ey1, ex0, ex1 = _mask_bbox_bounds(enclosure, pad=8)
+    if ey1 <= ey0 or ex1 <= ex0:
+        return False
+    fy0, fy1, fx0, fx1 = _mask_bbox_bounds(fill_mask, pad=12)
+    if fy1 > fy0 and fx1 > fx0:
+        y0, y1 = max(0, min(ey0, fy0)), min(h, max(ey1, fy1))
+        x0, x1 = max(0, min(ex0, fx0)), min(w, max(ex1, fx1))
+    else:
+        y0, y1, x0, x1 = ey0, ey1, ex0, ex1
+    gx_s, gy_s, gw_s, gh_s = (int(v) for v in group.box)
+    bpad = max(24, int(round(0.35 * max(1, min(gw_s, gh_s)))))
+    y0 = max(0, min(y0, gy_s - bpad))
+    y1 = min(h, max(y1, gy_s + gh_s + bpad))
+    x0 = max(0, min(x0, gx_s - bpad))
+    x1 = min(w, max(x1, gx_s + gw_s + bpad))
+    roi = (slice(y0, y1), slice(x0, x1))
+
+    enc_roi = enclosure[roi].astype(bool)
+    local_enc = enc_roi.copy()
+    ly0, ly1 = max(0, gy_s - bpad - y0), min(y1 - y0, gy_s + gh_s + bpad - y0)
+    lx0, lx1 = max(0, gx_s - bpad - x0), min(x1 - x0, gx_s + gw_s + bpad - x0)
+    box_roi = np.zeros_like(local_enc, dtype=bool)
+    box_roi[ly0:ly1, lx0:lx1] = True
+    cropped = local_enc & box_roi
+    if np.count_nonzero(cropped) >= 64:
+        local_enc = cropped
+    for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+        local_enc[
+            max(0, ny - 2 - y0):min(y1 - y0, ny + nh + 2 - y0),
+            max(0, nx - 2 - x0):min(x1 - x0, nx + nw + 2 - x0),
+        ] = False
+
+    fm_roi = (fill_mask[roi] > 0).astype(np.uint8)
+    dilated_fill = cv2.dilate(fm_roi, np.ones((5, 5), np.uint8)) > 0
+    visible_paper = local_enc & ~dilated_fill
+    if np.count_nonzero(visible_paper) < 24:
+        visible_paper = enc_roi & ~dilated_fill
+    orig_roi = original_bgr[roi]
+    orig_gray = cv2.cvtColor(orig_roi, cv2.COLOR_BGR2GRAY)
+    if np.count_nonzero(visible_paper) < 36:
+        visible_paper = enc_roi & (orig_gray >= 215)
+    if np.count_nonzero(visible_paper) < 24:
+        return False
+    paper_gray = orig_gray[visible_paper]
+    if float(np.percentile(paper_gray, 90) - np.percentile(paper_gray, 25)) > 28.0:
+        return False
+    bright_paper = visible_paper & (orig_gray >= float(np.percentile(paper_gray, 50)))
+    sample_paper = bright_paper if np.count_nonzero(bright_paper) >= 16 else visible_paper
+    enclosure_white_color = np.median(orig_roi[sample_paper], axis=0).astype(np.uint8)
+
+    base_roi = (np.asarray(cleanup_mask[roi]) > 0).astype(np.uint8)
+    fm_grown = cv2.dilate(fm_roi, np.ones((5, 5), np.uint8))
+    halo = cv2.dilate(fm_grown, np.ones((7, 7), np.uint8)) > 0
+    fm_grown[halo & local_enc & (orig_gray <= 222)] = 1
+    sy0, sy1 = max(0, gy_s - 4 - y0), min(y1 - y0, gy_s + gh_s + 4 - y0)
+    sx0, sx1 = max(0, gx_s - 4 - x0), min(x1 - x0, gx_s + gw_s + 4 - x0)
+    if sy1 > sy0 and sx1 > sx0:
+        safe_encl = cv2.erode(enc_roi.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        sweep = safe_encl[sy0:sy1, sx0:sx1] & local_enc[sy0:sy1, sx0:sx1] & (orig_gray[sy0:sy1, sx0:sx1] <= 222)
+        fm_grown[sy0:sy1, sx0:sx1][sweep] = 1
+    protect = getattr(group, "structure_protect_mask", None)
+    if isinstance(protect, np.ndarray) and protect.shape == fill_mask.shape[:2]:
+        fm_grown[(protect[roi] > 0) & (base_roi == 0)] = 0
+    fm_grown[~enc_roi] = 0
+    # Record authorized fill extension on the ROI slice directly.
+    previous = getattr(group, "authorized_fill_extension", None)
+    if not (isinstance(previous, np.ndarray) and previous.shape == fill_mask.shape[:2]):
+        previous = np.zeros(fill_mask.shape[:2], dtype=bool)
+    previous[roi] |= (fm_grown > 0) & (base_roi == 0)
+    group.authorized_fill_extension = previous
+    result[roi][fm_grown > 0] = enclosure_white_color
+    return True
+
+
 def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, strategy="primary",
                              accepted_candidate=None):
     # Attempt-scoped: several strategies may run for one group, each calling
@@ -19178,7 +21231,7 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
     # test that selected this branch then stands, as before the spatial gate.
     spatial_gate_denies_constant = bool(
         config.CLEAN_HARMONIC_FILL
-        and constant_fill_class
+        and (constant_fill_class or local_background_class in {"textured_art", "gradient"})
         and spatial_class in {"SMOOTH_NONUNIFORM", "STRUCTURED_OR_TEXTURED"}
     )
     fill_mask = (
@@ -19188,6 +21241,7 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
     enclosure = getattr(group, "light_enclosure_interior", None)
     if (
         strategy != "caption_overlay"
+        and not spatial_gate_denies_constant
         and config.WHITE_BALLOON_FLAT_FILL
         and isinstance(enclosure, np.ndarray)
         and enclosure.shape == fill_mask.shape[:2]
@@ -19202,31 +21256,13 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
             )
         )
     ):
-        visible_paper = enclosure.astype(bool) & ~(
-            cv2.dilate((fill_mask > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-        )
-        if np.count_nonzero(visible_paper) >= 36:
-            paper_gray = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY)[visible_paper]
-            if float(np.percentile(paper_gray, 90) - np.percentile(paper_gray, 15)) <= 24.0:
-                bright_paper = visible_paper & (
-                    cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY) >= float(np.percentile(paper_gray, 50))
-                )
-                sample_paper = bright_paper if np.count_nonzero(bright_paper) >= 16 else visible_paper
-                enclosure_white_color = np.median(
-                    original_bgr[sample_paper], axis=0
-                ).astype(np.uint8)
-                base_u8 = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
-                fill_mask = cv2.dilate((fill_mask > 0).astype(np.uint8), np.ones((5, 5), np.uint8))
-                protect = getattr(group, "structure_protect_mask", None)
-                if isinstance(protect, np.ndarray) and protect.shape == fill_mask.shape:
-                    fill_mask[(protect > 0) & (base_u8 == 0)] = 0
-                fill_mask[~enclosure.astype(bool)] = 0
-                _record_fill_extension(group, fill_mask, base_u8)
-                result[fill_mask > 0] = enclosure_white_color
-                group.spatial_harmonic_gate_rejected = False
-                if isinstance(getattr(group, "background_metrics", None), dict):
-                    group.background_metrics["cleanup_fill_source"] = "white_enclosure_paper_median"
-                return result
+        if _try_white_enclosure_paper_fill(
+            result, original_bgr, group, cleanup_mask, fill_mask, enclosure
+        ):
+            group.spatial_harmonic_gate_rejected = False
+            if isinstance(getattr(group, "background_metrics", None), dict):
+                group.background_metrics["cleanup_fill_source"] = "white_enclosure_paper_median"
+            return result
     if spatial_gate_denies_constant and strategy != "caption_overlay":
         harmonic = _try_harmonic_boundary_fill(
             original_bgr, fill_mask, local_profile, spatial_class, group,
@@ -19278,15 +21314,22 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
             if learned is not None:
                 group.background_metrics["cleanup_fill_source"] = "learned_textured_gradient"
                 return learned
+        if config.CLEAN_HARMONIC_FILL and spatial_class == "SMOOTH_NONUNIFORM" and strategy != "caption_overlay":
+            harmonic = _try_harmonic_boundary_fill(
+                original_bgr, fill_mask, local_profile, spatial_class, group,
+            )
+            if harmonic is not None:
+                result[fill_mask > 0] = harmonic[fill_mask > 0]
+                result = _flatten_dark_backdrop_residue(result, original_bgr, fill_mask, local_profile)
+                group.background_metrics["cleanup_fill_source"] = "harmonic_boundary_fill"
+                return result
         # Preserve a spatially varying backdrop with bounded local inpainting.
         # A gradient is intentionally not flattened to its ring median.
-        repaired = cv2.inpaint(
-            original_bgr,
-            cleanup_mask.astype(np.uint8),
-            3,
-            cv2.INPAINT_TELEA,
-        )
-        result[cleanup_mask > 0] = repaired[cleanup_mask > 0]
+        roi = _mask_roi(fill_mask, 24)
+        if roi is not None:
+            local_m = (fill_mask[roi] > 0).astype(np.uint8) * 255
+            repaired = cv2.inpaint(original_bgr[roi], local_m, 3, cv2.INPAINT_TELEA)
+            result[roi][local_m > 0] = repaired[local_m > 0]
         group.background_metrics["cleanup_fill_source"] = "local_gradient_inpaint"
         return result
     white_region = (
@@ -19336,7 +21379,7 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
         # visible patch, so reconstruct from the surrounding artwork instead.
         white_region = False
         dark_region = False
-    enclosure_white_color = None
+    enclosure_filled = False
     enclosure = getattr(group, "light_enclosure_interior", None)
     if (
         config.WHITE_BALLOON_FLAT_FILL
@@ -19354,28 +21397,10 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
             )
         )
     ):
-        visible_paper = enclosure.astype(bool) & ~(
-            cv2.dilate((fill_mask > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        enclosure_filled = _try_white_enclosure_paper_fill(
+            result, original_bgr, group, cleanup_mask, fill_mask, enclosure
         )
-        if np.count_nonzero(visible_paper) >= 36:
-            paper_gray = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY)[visible_paper]
-            if float(np.percentile(paper_gray, 90) - np.percentile(paper_gray, 15)) <= 24.0:
-                bright_paper = visible_paper & (
-                    cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY) >= float(np.percentile(paper_gray, 50))
-                )
-                sample_paper = bright_paper if np.count_nonzero(bright_paper) >= 16 else visible_paper
-                enclosure_white_color = np.median(
-                    original_bgr[sample_paper], axis=0
-                ).astype(np.uint8)
-                base_u8 = (np.asarray(cleanup_mask) > 0).astype(np.uint8)
-                fill_mask = cv2.dilate((fill_mask > 0).astype(np.uint8), np.ones((5, 5), np.uint8))
-                protect = getattr(group, "structure_protect_mask", None)
-                if isinstance(protect, np.ndarray) and protect.shape == fill_mask.shape:
-                    fill_mask[(protect > 0) & (base_u8 == 0)] = 0
-                fill_mask[~enclosure.astype(bool)] = 0
-                _record_fill_extension(group, fill_mask, base_u8)
-    if enclosure_white_color is not None:
-        result[fill_mask > 0] = enclosure_white_color
+    if enclosure_filled:
         if isinstance(getattr(group, "background_metrics", None), dict):
             group.background_metrics["cleanup_fill_source"] = "white_enclosure_paper_median"
     elif white_region:
@@ -19407,10 +21432,12 @@ def _apply_cleanup_mask_fill(current_bgr, original_bgr, group, cleanup_mask, str
         )
     else:
         radius = 1 if strategy in {"conservative", "source_scoped"} else 2
-        local = cv2.inpaint(
-            _telea_source_without_fringe(result, cleanup_mask), cleanup_mask,
-            radius, cv2.INPAINT_TELEA)
-        result[cleanup_mask > 0] = local[cleanup_mask > 0]
+        roi = _mask_roi(cleanup_mask, max(24, radius * 8))
+        if roi is not None:
+            local_m = (cleanup_mask[roi] > 0).astype(np.uint8) * 255
+            local_src = _telea_source_without_fringe(result[roi], local_m)
+            local = cv2.inpaint(local_src, local_m, radius, cv2.INPAINT_TELEA)
+            result[roi][local_m > 0] = local[local_m > 0]
     return result
 
 
@@ -19554,13 +21581,15 @@ def _apply_textured_caption_overlay(img_bgr, mask, *, radius=3, original_bgr=Non
     if (not isinstance(mask, np.ndarray) or mask.ndim != 2
             or mask.shape != img_bgr.shape[:2] or not np.any(mask)):
         return img_bgr.copy()
-    effective_mask = mask > 0
-    inpaint_mask = effective_mask.astype(np.uint8) * 255
-    repaired = cv2.inpaint(
-        _telea_source_without_fringe(img_bgr, inpaint_mask), inpaint_mask,
-        int(radius), cv2.INPAINT_TELEA)
     result = img_bgr.copy()
-    result[effective_mask] = repaired[effective_mask]
+    roi = _mask_roi(mask, max(24, int(radius) * 8))
+    if roi is None:
+        return result
+    local_mask = (mask[roi] > 0).astype(np.uint8) * 255
+    local_src = _telea_source_without_fringe(img_bgr[roi], local_mask)
+    repaired = cv2.inpaint(local_src, local_mask, int(radius), cv2.INPAINT_TELEA)
+    result[roi][local_mask > 0] = repaired[local_mask > 0]
+    inpaint_mask = (mask > 0).astype(np.uint8) * 255
     result = _restore_lost_local_texture(
         result, original_bgr if original_bgr is not None else img_bgr,
         inpaint_mask, group=group,
@@ -19623,9 +21652,12 @@ def _estimated_white_region_fill_color(img_bgr, mask, box):
 # font size. The source OCR line boxes already carry per-line height, which is
 # a generic, source-derived hierarchy signal with no text/page/region literal
 # involved.
-def _line_ink_height(source_bgr, box):
+def _line_ink_height(source_bgr, box, line=None):
     """Height of the ink rows inside an OCR line box, or ``None``."""
-    mask, _gray = _glyph_ink_mask(source_bgr, box)
+    if line is not None:
+        mask, _ = _line_straightened_ink_mask(source_bgr, line)
+    else:
+        mask, _gray = _glyph_ink_mask(source_bgr, box)
     if mask is None:
         return None
     # The letters' band: the longest run of rows holding at least a quarter of
@@ -19664,9 +21696,24 @@ def _source_line_scale_ratios(group, source_bgr=None):
     a size hierarchy.
     """
     lines = [line for line in getattr(group, "lines", []) or [] if line.box[3] > 0]
-    heights = [float(line.box[3]) for line in lines]
+    if len(lines) < 2:
+        return None
+    # Side-by-side fragments on the same visual row mean len(group.lines) != visual rows,
+    # and vertically overlapping stacked lines mean tilted text where axis-aligned box/ink
+    # height is inflated by width * sin(angle) rather than true font size.
+    for i in range(len(lines)):
+        ax, ay, aw, ah = lines[i].box
+        for j in range(i + 1, len(lines)):
+            bx, by, bw, bh = lines[j].box
+            v_ov = min(ay + ah, by + bh) - max(ay, by)
+            h_ov = min(ax + aw, bx + bw) - max(ax, bx)
+            if v_ov >= 0.5 * min(ah, bh) and h_ov < 0.35 * min(max(1, aw), max(1, bw)):
+                return None
+            if h_ov >= 0.35 * min(max(1, aw), max(1, bw)) and v_ov >= 0.15 * min(ah, bh):
+                return None
+    heights = [_line_true_height(line) for line in lines]
     if source_bgr is not None and lines:
-        inked = [_line_ink_height(source_bgr, line.box) for line in lines]
+        inked = [_line_ink_height(source_bgr, line.box, line=line) for line in lines]
         if not all(inked):
             # An unmeasurable line (asterisks, a tiny crop) leaves nothing but
             # the box, which a punctuation mark or an outline stretches: a
@@ -19746,13 +21793,18 @@ def _build_per_line_plan(draw, lines, ratios, base_font_size, *, font_role, font
         return None
 
 
-def _draw_multiline_per_font(draw, origin, lines, plan, *, fill, spacing, stroke_width=0, stroke_fill=None):
+def _draw_multiline_per_font(draw, origin, lines, plan, *, fill, spacing, stroke_width=0, stroke_fill=None, align="center"):
     x0, y0 = origin
     y = y0
     for line, font, w, h, left, top in zip(
         lines, plan["fonts"], plan["widths"], plan["heights"], plan["lefts"], plan["tops"],
     ):
-        x = x0 + (plan["width"] - w) / 2.0 - left
+        if align == "left":
+            x = x0 - left
+        elif align == "right":
+            x = x0 + (plan["width"] - w) - left
+        else:
+            x = x0 + (plan["width"] - w) / 2.0 - left
         draw.text((x, y - top), line, font=font, fill=fill,
                   stroke_width=stroke_width, stroke_fill=stroke_fill)
         y += h + spacing
@@ -19982,6 +22034,121 @@ def _clamp_horizontal_span_to_neighbors(
     return left, right
 
 
+def _paint_tilted_text_tile(
+    tile_size,
+    offset,
+    *,
+    text_block,
+    lines,
+    font,
+    line_plan,
+    style,
+    spacing,
+    text_align,
+    bg_rgb=(0, 0, 0),
+):
+    """Paint glow, drop shadow, and main glyphs onto a transparent RGBA tile."""
+    tile = Image.new("RGBA", tile_size, tuple(bg_rgb[:3]) + (0,))
+    dx, dy = offset
+
+    def _draw_layer(target_draw, pos, fill_rgba, stroke_rgba, stroke_w):
+        if line_plan:
+            _draw_multiline_per_font(
+                target_draw,
+                pos,
+                lines,
+                line_plan,
+                fill=fill_rgba,
+                spacing=spacing,
+                stroke_width=stroke_w,
+                stroke_fill=stroke_rgba,
+                align=text_align,
+            )
+        else:
+            target_draw.multiline_text(
+                pos,
+                text_block,
+                font=font,
+                fill=fill_rgba,
+                spacing=spacing,
+                align=text_align,
+                stroke_width=stroke_w,
+                stroke_fill=stroke_rgba,
+            )
+
+    if style.glow_fill and style.glow_radius > 0:
+        glow = Image.new("RGBA", tile_size, (0, 0, 0, 0))
+        glow_draw = ImageDraw.Draw(glow)
+        _draw_layer(
+            glow_draw,
+            (dx, dy),
+            tuple(style.glow_fill) + (190,),
+            tuple(style.glow_fill) + (210,),
+            style.stroke_width,
+        )
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=style.glow_radius))
+        tile = Image.alpha_composite(tile, glow)
+
+    tile_draw = ImageDraw.Draw(tile)
+    if style.shadow_fill:
+        shadow_rgba = (
+            tuple(style.shadow_fill) + (255,)
+            if len(style.shadow_fill) == 3
+            else tuple(style.shadow_fill)
+        )
+        _draw_layer(
+            tile_draw,
+            (dx + style.shadow_offset[0], dy + style.shadow_offset[1]),
+            shadow_rgba,
+            shadow_rgba,
+            style.stroke_width,
+        )
+
+    fill_rgba = tuple(style.fill) + (255,) if len(style.fill) == 3 else tuple(style.fill)
+    stroke_rgba = (
+        tuple(style.stroke_fill) + (255,)
+        if len(style.stroke_fill) == 3
+        else tuple(style.stroke_fill)
+    )
+    _draw_layer(tile_draw, (dx, dy), fill_rgba, stroke_rgba, style.stroke_width)
+    return tile
+
+
+def _group_is_single_reading_row(group, *, is_tilted: bool = False, tilt_deg: float = 0.0) -> bool:
+    """True when >= 2 OCR lines lie horizontally on one visual reading row."""
+    group_lines = [ln for ln in (getattr(group, "lines", None) or ()) if getattr(ln, "box", None)]
+    if len(group_lines) < 2:
+        return False
+    if is_tilted:
+        theta = math.radians(tilt_deg)
+        v_bounds = [_rotated_bounds_of_polygons([_line_poly_points(ln)], theta) for ln in group_lines]
+        v_centers = [0.5 * (b[1] + b[3]) for b in v_bounds]
+        med_h = float(np.median([_line_true_height(ln) for ln in group_lines]))
+        return (max(v_centers) - min(v_centers)) <= max(8.0, 0.55 * med_h)
+    y_centers = [ln.box[1] + ln.box[3] / 2.0 for ln in group_lines]
+    med_h = float(np.median([max(1, ln.box[3]) for ln in group_lines]))
+    return (max(y_centers) - min(y_centers)) <= max(8.0, 0.55 * med_h)
+
+
+def _group_has_same_row_word_fragments(group) -> bool:
+    """True when group lines split horizontal prose rows into non-overlapping columns."""
+    lines = [ln for ln in (getattr(group, "lines", None) or ()) if getattr(ln, "box", None)]
+    if len(lines) < 2:
+        return False
+    for idx in range(len(lines)):
+        ax, ay, aw, ah = lines[idx].box
+        acy = ay + ah / 2.0
+        for jdx in range(idx + 1, len(lines)):
+            bx, by, bw, bh = lines[jdx].box
+            bcy = by + bh / 2.0
+            if abs(acy - bcy) > 0.55 * max(1.0, min(ah, bh)):
+                continue
+            x_ov = min(ax + aw, bx + bw) - max(ax, bx)
+            if x_ov < 0.35 * max(1.0, min(aw, bw)):
+                return True
+    return False
+
+
 def _draw_group_translation(img_bgr, group, font_path, strategy="primary", source_bgr=None):
     # Translations stored before the OCR normalised censoring can still carry the ideographs the
     # OCR read for asterisks; they would be drawn as missing-glyph boxes. Also strip decorative
@@ -19992,37 +22159,135 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
         text = stripped_dingbats
     if not text:
         return img_bgr
-    if strategy == "caption_overlay":
-        return _draw_rotated_caption_translation(img_bgr, group, font_path, text)
 
     style_box = _safe_draw_box(group.box, img_bgr.shape, group)
-    draw_box = style_box
     vertical_source = _group_is_vertical_cjk(group)
-    if vertical_source:
-        # Vertical CJK columns are tall and narrow; the translation is set horizontally,
-        # so it gets a block as wide as the columns are tall (centred, inside the page) -
-        # clamped at the midpoint toward any neighbouring balloon so double balloons never overlap.
-        bx, by, bw, bh = (int(v) for v in draw_box)
-        width_target = min(int(img_bgr.shape[1]), max(bw, int(0.85 * bh)))
-        cx = bx + bw / 2.0
-        nx = int(max(0, min(img_bgr.shape[1] - width_target, cx - width_target / 2.0)))
-        cl0, cl1 = _clamp_horizontal_span_to_neighbors(
-            nx, nx + width_target, bx, by, bw, bh, getattr(group, "neighbor_text_boxes", None)
-        )
-        enclosure = getattr(group, "light_enclosure_interior", None)
-        if isinstance(enclosure, np.ndarray) and enclosure.shape == img_bgr.shape[:2] and np.any(enclosure):
-            band = enclosure[max(0, by):min(enclosure.shape[0], by + bh), :]
-            xs_enc = np.where(band.any(axis=0))[0]
-            if xs_enc.size and int(xs_enc.max() - xs_enc.min()) >= max(16, int(0.75 * bw)):
-                cl0 = max(cl0, int(xs_enc.min()) + 3)
-                cl1 = min(cl1, int(xs_enc.max()) - 2)
-        if cl1 - cl0 >= max(16, bw):
-            draw_box = (cl0, by, max(16, cl1 - cl0), bh)
-    group.safe_area = tuple(draw_box)
+    tilt_deg = 0.0 if vertical_source else _group_tilt_angle_degrees(group)
+    is_tilted = abs(tilt_deg) >= 5.0
+    if (
+        strategy == "caption_overlay"
+        and not is_tilted
+        and not _group_has_same_row_word_fragments(group)
+        and not _ring_proven_smooth_surface(getattr(group, "background_metrics", None))
+    ):
+        return _draw_rotated_caption_translation(img_bgr, group, font_path, text)
+    group.rotation_deg = round(float(tilt_deg), 2) if is_tilted else 0.0
+
+    obb_cx = obb_cy = 0.0
+    obb_global_box = style_box
+    if is_tilted:
+        theta = math.radians(tilt_deg)
+        group_polys = [_line_poly_points(ln) for ln in (getattr(group, "lines", None) or ())]
+        u_min, v_min, u_max, v_max = _rotated_bounds_of_polygons(group_polys, theta)
+        obb_h_orig = max(1.0, v_max - v_min)
+        pad_u = max(4.0, min(14.0, (u_max - u_min) * 0.05))
+        pad_v = max(2.0, min(8.0, (v_max - v_min) * 0.07))
+        u_min -= pad_u
+        u_max += pad_u
+        v_min -= pad_v
+        v_max += pad_v
+
+        nb_polys = getattr(group, "neighbor_group_polys", None)
+        if nb_polys is None:
+            nb_polys = [
+                np.array(
+                    [[nx, ny], [nx + nw, ny], [nx + nw, ny + nh], [nx, ny + nh]],
+                    dtype=np.float32,
+                )
+                for nx, ny, nw, nh in (getattr(group, "neighbor_text_boxes", None) or ())
+            ]
+        u_w = max(1.0, u_max - u_min)
+        grp_vc = 0.5 * (v_min + v_max)
+        cand_v_min, cand_v_max = v_min, v_max
+        for nb_poly in nb_polys:
+            nb_u0, nb_v0, nb_u1, nb_v1 = _rotated_bounds_of_polygons([nb_poly], theta)
+            nb_u_w = max(1.0, nb_u1 - nb_u0)
+            u_ov = min(u_max, nb_u1) - max(u_min, nb_u0)
+            if u_ov < 0.25 * min(u_w, nb_u_w):
+                continue
+            v_ov = min(v_max, nb_v1) - max(v_min, nb_v0)
+            if v_ov <= 0.0:
+                continue
+            nb_vc = 0.5 * (nb_v0 + nb_v1)
+            v_mid = 0.5 * (grp_vc + nb_vc)
+            if nb_vc < grp_vc:
+                cand_v_min = max(cand_v_min, v_mid + 2.0)
+            elif nb_vc > grp_vc:
+                cand_v_max = min(cand_v_max, v_mid - 2.0)
+        if cand_v_max - cand_v_min >= max(18.0, 0.40 * obb_h_orig):
+            v_min, v_max = cand_v_min, cand_v_max
+
+        w_obb = max(20, int(round(u_max - u_min)))
+        h_obb = max(14, int(round(v_max - v_min)))
+        obb_cu = 0.5 * (u_min + u_max)
+        obb_cv = 0.5 * (v_min + v_max)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        obb_cx = obb_cu * cos_t - obb_cv * sin_t
+        obb_cy = obb_cu * sin_t + obb_cv * cos_t
+        img_h, img_w = img_bgr.shape[:2]
+        corners_xy = [
+            (cu * cos_t - cv * sin_t, cu * sin_t + cv * cos_t)
+            for cu, cv in ((u_min, v_min), (u_max, v_min), (u_max, v_max), (u_min, v_max))
+        ]
+        obb_gx1 = max(0, int(math.floor(min(cx for cx, _ in corners_xy))))
+        obb_gy1 = max(0, int(math.floor(min(cy for _, cy in corners_xy))))
+        obb_gx2 = min(img_w, int(math.ceil(max(cx for cx, _ in corners_xy))))
+        obb_gy2 = min(img_h, int(math.ceil(max(cy for _, cy in corners_xy))))
+        obb_global_box = (obb_gx1, obb_gy1, max(1, obb_gx2 - obb_gx1), max(1, obb_gy2 - obb_gy1))
+        draw_box = (0, 0, w_obb, h_obb)
+        group.safe_area = obb_global_box
+    else:
+        draw_box = style_box
+        # Stacked tilted UI cards/comments have axis-aligned boxes that overlap
+        # vertically with their neighbours; clamp draw_box at the vertical midpoint
+        # between stacked neighbours so translated blocks never overprint each other.
+        if not vertical_source:
+            bx, by, bw, bh = (int(v) for v in draw_box)
+            cy = by + bh / 2.0
+            top_lim, bot_lim = by, by + bh
+            for nx, ny, nw, nh in getattr(group, "neighbor_text_boxes", None) or ():
+                h_ov = min(bx + bw, nx + nw) - max(bx, nx)
+                if h_ov < 0.25 * min(max(1, bw), max(1, nw)):
+                    continue
+                v_ov = min(by + bh, ny + nh) - max(by, ny)
+                if v_ov <= 0:
+                    continue
+                ncy = ny + nh / 2.0
+                mid_y = int(round((cy + ncy) / 2.0))
+                if ncy < cy:
+                    top_lim = max(top_lim, mid_y + 2)
+                elif ncy > cy:
+                    bot_lim = min(bot_lim, mid_y - 2)
+            if bot_lim - top_lim >= max(24, int(bh * 0.40)):
+                draw_box = (bx, top_lim, bw, bot_lim - top_lim)
+        if vertical_source:
+            # Vertical CJK columns are tall and narrow; the translation is set horizontally,
+            # so it gets a block as wide as the columns are tall (centred, inside the page) -
+            # clamped at the midpoint toward any neighbouring balloon so double balloons never overlap.
+            bx, by, bw, bh = (int(v) for v in draw_box)
+            width_target = min(int(img_bgr.shape[1]), max(bw, int(0.85 * bh)))
+            cx = bx + bw / 2.0
+            nx = int(max(0, min(img_bgr.shape[1] - width_target, cx - width_target / 2.0)))
+            cl0, cl1 = _clamp_horizontal_span_to_neighbors(
+                nx, nx + width_target, bx, by, bw, bh, getattr(group, "neighbor_text_boxes", None)
+            )
+            enclosure = getattr(group, "light_enclosure_interior", None)
+            if isinstance(enclosure, np.ndarray) and enclosure.shape == img_bgr.shape[:2] and np.any(enclosure):
+                band = enclosure[max(0, by):min(enclosure.shape[0], by + bh), :]
+                xs_enc = np.where(band.any(axis=0))[0]
+                if xs_enc.size and int(xs_enc.max() - xs_enc.min()) >= max(16, int(0.75 * bw)):
+                    cl0 = max(cl0, int(xs_enc.min()) + 3)
+                    cl1 = min(cl1, int(xs_enc.max()) - 2)
+            if cl1 - cl0 >= max(16, bw):
+                draw_box = (cl0, by, max(16, cl1 - cl0), bh)
+        group.safe_area = tuple(draw_box)
+
     typography_source = source_bgr if source_bgr is not None else img_bgr
     style = (
         _caption_overlay_text_style(img_bgr, style_box)
         if strategy == "caption_overlay"
+        and not is_tilted
+        and not _ring_proven_smooth_surface(getattr(group, "background_metrics", None))
         else _text_style_for_region(typography_source, style_box)
     )
     typo_cache = getattr(group, "_cached_typo_profile", None)
@@ -20053,7 +22318,7 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
 
     safe_padding = config.TEXT_SAFE_PADDING
     inset_x = max(4, min(safe_padding, int(w * 0.11)))
-    inset_y = max(4, min(safe_padding, int(h * 0.14)))
+    inset_y = max(2 if (is_tilted and h < 28) else 4, min(safe_padding, int(h * 0.14)))
     if w <= 100:
         inset_x = max(4, min(inset_x, int(w * 0.06)))
     content_x = x + inset_x
@@ -20062,8 +22327,10 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     content_h = max(12, h - inset_y * 2)
 
     # A vertical column's character size is its width; its height is the whole column.
-    source_line_heights = [line.box[2] if vertical_source else line.box[3]
-                           for line in group.lines if line.box[3] > 0]
+    source_line_heights = [
+        _line_true_height(line, vertical_source=vertical_source)
+        for line in group.lines if line.box[3] > 0
+    ]
     source_height = float(np.median(source_line_heights)) if source_line_heights else h
     # The smallest size this balloon may use: the global floor, unless the page's own
     # lettering is smaller (manga scans at ~960 px wide letter at ~15 px). There the
@@ -20194,8 +22461,9 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     # on font_size, and the wrap below needs it as a target line count so the
     # translated text has an unambiguous line to land each source ratio on.
     line_scales = _source_line_scale_ratios(group, typography_source)
+    single_reading_row = _group_is_single_reading_row(group, is_tilted=is_tilted, tilt_deg=tilt_deg)
     start_font_size = font_size
-    fit_floor = max(8, min_font - 3)
+    fit_floor = max(6, min_font - 5) if vertical_source else max(8, min_font - 3)
     while font_size >= fit_floor:
         font = get_font(preview_font_path or font_path, font_size, role=font_role,
                         prefer_role=prefer_preview_role, text=text)
@@ -20209,7 +22477,7 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
             # A "Label: value" list keeps one item per line, as the source sets it.
             lines = [part for item in list_items for part in _wrap_text(
                 draw, item, font, max_width=max(12, wrap_width), split_long_words=font_size <= min_font)]
-        elif config.AUTO_LINE_WRAP and typography_profile.get("font_class") in {
+        elif config.AUTO_LINE_WRAP and not single_reading_row and typography_profile.get("font_class") in {
             "condensed_display", "tall_display",
         }:
             max_chars = max(8, int(max(12, wrap_width) / max(1, font_size * 0.58)))
@@ -20296,7 +22564,7 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     # (one white region) do not share text.
     shape_layout = None
     balloon_area = None
-    if config.RENDER_FIT_BALLOON_SHAPE and config.AUTO_LINE_WRAP:
+    if not is_tilted and config.RENDER_FIT_BALLOON_SHAPE and config.AUTO_LINE_WRAP:
         balloon_area = _balloon_text_area(group, img_bgr.shape, source_bgr)
     if balloon_area is not None:
         gx, gy, gw, gh = (int(v) for v in group.box)
@@ -20331,9 +22599,10 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
             balloon_area = None
     if balloon_area is not None:
         center = (x + w / 2.0, y + h / 2.0)
-        # Never below the size the rectangle reached (when it fit): the shape is
-        # chosen for its lines, not paid for with smaller text.
-        lowest = fit_floor if (overflow_ratio > 0.0 or vertical_source) else font_size
+        # Allow shrinking down to fit_floor so the text actually fits inside the
+        # true balloon contour rather than falling back to the outer rectangle
+        # (which can spill over curved borders or art in compound/oval balloons).
+        lowest = fit_floor
         for candidate_size in range(start_font_size, lowest - 1, -1):
             candidate_font = get_font(preview_font_path or font_path, candidate_size, role=font_role,
                                       prefer_role=prefer_preview_role, text=text)
@@ -20354,12 +22623,17 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     group.font_size = font_size
     group.text_overflow_ratio = float(overflow_ratio)
     group.typography_profile = dict(typography_profile)  # now carries alignment and ink-derived size
-    group.draw_box = tuple(draw_box)
+    group.draw_box = obb_global_box if is_tilted else tuple(draw_box)
     group.rendered_lines = list(lines)  # renderer's final wrapping (source of truth for PSD)
     text_block = "\n".join(lines)
     text_w = text_bbox[2] - text_bbox[0]
     text_h = text_bbox[3] - text_bbox[1]
-    draw_x = content_x + (content_w - text_w) / 2 - text_bbox[0]
+    if text_align == "left":
+        draw_x = content_x - text_bbox[0]
+    elif text_align == "right":
+        draw_x = content_x + (content_w - text_w) - text_bbox[0]
+    else:
+        draw_x = content_x + (content_w - text_w) / 2 - text_bbox[0]
     draw_y = content_y + (content_h - text_h) / 2 - text_bbox[1]
 
     # Per-line hierarchy (TDD #84F32R): only engages when the target wrapped
@@ -20398,7 +22672,12 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     if line_plan:
         text_w = line_plan["width"]
         text_h = line_plan["height"]
-        draw_x = content_x + (content_w - text_w) / 2
+        if text_align == "left":
+            draw_x = content_x
+        elif text_align == "right":
+            draw_x = content_x + (content_w - text_w)
+        else:
+            draw_x = content_x + (content_w - text_w) / 2
         draw_y = content_y + (content_h - text_h) / 2
         text_bbox = (0, 0, text_w, text_h)
         group.line_font_sizes = list(line_plan["sizes"])
@@ -20410,10 +22689,33 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
         return img_bgr
 
     stroke_pad = max(style.stroke_width, 1)
+    if not is_tilted and not shape_layout:
+        img_w_bound = int(img_bgr.shape[1])
+        min_x_bound = float(stroke_pad + 2)
+        max_x_bound = float(max(min_x_bound, img_w_bound - stroke_pad - 2))
+        if draw_x + text_bbox[0] < min_x_bound:
+            draw_x = min_x_bound - text_bbox[0]
+        if draw_x + text_bbox[2] > max_x_bound:
+            draw_x = max(min_x_bound - text_bbox[0], max_x_bound - text_bbox[2])
     tx1 = int(np.floor(draw_x + text_bbox[0] - stroke_pad))
     ty1 = int(np.floor(draw_y + text_bbox[1] - stroke_pad))
     tx2 = int(np.ceil(draw_x + text_bbox[2] + stroke_pad))
     ty2 = int(np.ceil(draw_y + text_bbox[3] + stroke_pad))
+    if not is_tilted and not shape_layout:
+        clamped_tx1 = max(0, tx1)
+        clamped_tx2 = min(int(img_bgr.shape[1]), tx2)
+        if clamped_tx1 < draw_box[0] or clamped_tx2 > draw_box[0] + draw_box[2]:
+            bx0 = min(draw_box[0], clamped_tx1)
+            bx1 = max(draw_box[0] + draw_box[2], clamped_tx2)
+            by0, by1 = draw_box[1], draw_box[1] + draw_box[3]
+            if all(
+                nx + nw <= bx0 or nx >= bx1 or ny + nh <= by0 or ny >= by1
+                for nx, ny, nw, nh in (getattr(group, "neighbor_text_boxes", None) or ())
+            ):
+                draw_box = (bx0, by0, max(1, bx1 - bx0), draw_box[3])
+                x, y, w, h = draw_box
+                group.draw_box = tuple(draw_box)
+                group.safe_area = tuple(draw_box)
     translation_box = (tx1, ty1, max(1, tx2 - tx1), max(1, ty2 - ty1))
     # Fit must include the rendered *effect* footprint, not just the raw
     # glyph+stroke box: a glow (Gaussian-blurred halo) or a shadow offset both
@@ -20461,6 +22763,74 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
         group.translation_validation_reason = "translation_effect_outside_safe_area"
         return img_bgr
 
+    if is_tilted:
+        tile_pad = effect_pad + 4
+        tile_w = w + 2 * tile_pad
+        tile_h = h + 2 * tile_pad
+        bg_rgb = tuple(
+            (style.stroke_fill if (style.stroke_width > 0 and style.stroke_fill) else style.fill)[:3]
+        )
+        tile = _paint_tilted_text_tile(
+            (tile_w, tile_h),
+            (tile_pad + draw_x, tile_pad + draw_y),
+            text_block=text_block,
+            lines=lines,
+            font=font,
+            line_plan=line_plan,
+            style=style,
+            spacing=spacing,
+            text_align=text_align,
+            bg_rgb=bg_rgb,
+        )
+        rotated = tile.rotate(
+            -tilt_deg,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+            fillcolor=bg_rgb + (0,),
+        )
+        px = int(round(obb_cx - rotated.width / 2.0))
+        py = int(round(obb_cy - rotated.height / 2.0))
+        img_h, img_w = img_bgr.shape[:2]
+        rx1 = max(0, px)
+        ry1 = max(0, py)
+        rx2 = min(img_w, px + rotated.width)
+        ry2 = min(img_h, py + rotated.height)
+        if rx2 <= rx1 or ry2 <= ry1:
+            return img_bgr
+        rot_arr = np.asarray(rotated)
+        alpha_mask = rot_arr[:, :, 3] > 8
+        if np.any(alpha_mask):
+            ays, axs = np.nonzero(alpha_mask)
+            min_ax, max_ax = int(axs.min()), int(axs.max())
+            if px + min_ax < 2:
+                px = min(img_w - max_ax - 2, 2 - min_ax)
+            elif px + max_ax >= img_w - 2:
+                px = max(2 - min_ax, (img_w - 3) - max_ax)
+            rx1 = max(0, px)
+            ry1 = max(0, py)
+            rx2 = min(img_w, px + rotated.width)
+            ry2 = min(img_h, py + rotated.height)
+            if rx2 <= rx1 or ry2 <= ry1:
+                return img_bgr
+            g_tx1 = max(0, min(img_w - 1, px + min_ax))
+            g_ty1 = max(0, min(img_h - 1, py + int(ays.min())))
+            g_tx2 = min(img_w, max(g_tx1 + 1, px + max_ax + 1))
+            g_ty2 = min(img_h, max(g_ty1 + 1, py + int(ays.max()) + 1))
+            global_tbox = (g_tx1, g_ty1, g_tx2 - g_tx1, g_ty2 - g_ty1)
+        else:
+            global_tbox = obb_global_box
+        group.translation_box = global_tbox
+        group.effect_box = global_tbox
+        merged_safe = _union_boxes([obb_global_box, global_tbox])
+        group.safe_area = merged_safe
+        group.draw_box = merged_safe
+        crop_rot = rotated.crop((rx1 - px, ry1 - py, rx2 - px, ry2 - py))
+        canvas = Image.fromarray(cv2.cvtColor(img_bgr[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2RGB)).convert("RGBA")
+        canvas.alpha_composite(crop_rot, (0, 0))
+        rendered_bgr = img_bgr.copy()
+        rendered_bgr[ry1:ry2, rx1:rx2] = cv2.cvtColor(np.asarray(canvas.convert("RGB")), cv2.COLOR_RGB2BGR)
+        return rendered_bgr
+
     img_h, img_w = img_bgr.shape[:2]
     roi_pad = max(48, int(round(float(style.glow_radius or 0) * 3.0)) + 24)
     rx1 = max(0, min(x, ex1, int(group.box[0])) - roi_pad)
@@ -20490,7 +22860,8 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
             _draw_multiline_per_font(
                 glow_draw, (local_dx, local_dy), lines, line_plan,
                 fill=style.glow_fill + (190,), spacing=spacing,
-                stroke_width=max(style.stroke_width + 1, 2), stroke_fill=style.glow_fill + (210,),
+                stroke_width=style.stroke_width, stroke_fill=style.glow_fill + (210,),
+                align=text_align,
             )
         else:
             glow_draw.multiline_text(
@@ -20500,7 +22871,7 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
                 fill=style.glow_fill + (190,),
                 spacing=spacing,
                 align=text_align,
-                stroke_width=max(style.stroke_width + 1, 2),
+                stroke_width=style.stroke_width,
                 stroke_fill=style.glow_fill + (210,),
             )
         glow = glow.filter(ImageFilter.GaussianBlur(radius=style.glow_radius))
@@ -20513,11 +22884,14 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
         if local_shape_layout:
             for line, lx, ly in local_shape_layout:
                 draw.text((lx + style.shadow_offset[0], ly + style.shadow_offset[1]), line,
-                          font=font, fill=style.shadow_fill)
+                          font=font, fill=style.shadow_fill,
+                          stroke_width=style.stroke_width, stroke_fill=style.shadow_fill)
         elif line_plan:
             _draw_multiline_per_font(
                 draw, (shadow_x, shadow_y), lines, line_plan,
                 fill=style.shadow_fill, spacing=spacing,
+                stroke_width=style.stroke_width, stroke_fill=style.shadow_fill,
+                align=text_align,
             )
         else:
             draw.multiline_text(
@@ -20527,6 +22901,8 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
                 fill=style.shadow_fill,
                 spacing=spacing,
                 align=text_align,
+                stroke_width=style.stroke_width,
+                stroke_fill=style.shadow_fill,
             )
 
     if local_shape_layout:
@@ -20538,6 +22914,7 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
             draw, (local_dx, local_dy), lines, line_plan,
             fill=style.fill, spacing=spacing,
             stroke_width=style.stroke_width, stroke_fill=style.stroke_fill,
+            align=text_align,
         )
     else:
         draw.multiline_text(
@@ -20891,13 +23268,9 @@ def _translation_label_eligible(group):
 def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied_boxes=()):
     """Place a translation without reconstructing the art under the source text.
 
-    The last resort when every cleanup strategy was refused because rebuilding the
-    art there was unsafe: the English used to stay on the page. Scanlation practice
-    instead leaves the art alone - a sound effect keeps its drawn lettering with
-    the Portuguese set beside it, and dialogue over art goes in an opaque caption
-    box laid over the source text, grown until the translation fits (which also
-    covers text that did not fit its narrow region). Returns ``(page, allowed
-    mask, label box, mode)`` or ``None`` when there is nothing to place.
+    Use an adjacent outlined label on open art, fit text inside a known balloon,
+    and keep an opaque replacement inside an identified narration box. Return
+    the rendered page, allowed mask, label bounds and mode when placement fits.
     """
     text = str(group.translation or group.translation_candidate or "").strip()
     if not text or text.casefold() == str(group.text or "").strip().casefold():
@@ -20925,9 +23298,54 @@ def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied
         box = draw.multiline_textbbox((0, 0), block, font=font, spacing=2, align="center", stroke_width=2)
         return lines, block, box[2] - box[0], box[3] - box[1], box
 
-    if group.classification == "sfx":
+    enclosure = getattr(group, "light_enclosure_interior", None)
+    has_light_enc = isinstance(enclosure, np.ndarray) and enclosure.shape == (page_h, page_w) and np.any(enclosure)
+    # Guard against stamping a giant opaque caption_box over a multi-section screen/panel
+    # or tilted UI (e.g. a 500x530 news screen misclassified as narration_box).
+    oversized_screen_box = (
+        (gw >= 0.65 * page_w and gh >= 0.45 * page_w)
+        or (gw * gh > max(140_000, int(0.20 * page_w * min(page_h, page_w * 2))))
+    )
+    tilted_lines = False
+    angles = []
+    for line in (getattr(group, "lines", None) or ()):
+        poly = getattr(line, "polygon", None)
+        if poly is not None:
+            pts = np.asarray(poly, dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+                dx = float(pts[1, 0] - pts[0, 0])
+                dy = float(pts[1, 1] - pts[0, 1])
+                if math.hypot(dx, dy) >= 20.0:
+                    angles.append(abs(math.degrees(math.atan2(dy, dx))))
+    if angles and float(np.median(angles)) > 4.0:
+        tilted_lines = True
+    is_real_box = (
+        (getattr(group, "background_type", "") == "narration_box")
+        and not has_light_enc
+        and not oversized_screen_box
+        and not tilted_lines
+    )
+    on_art = not is_real_box and not has_light_enc
+    if group.classification == "sfx" or on_art:
         size = int(min(36, max(12, gh * 0.35)))
-        font = get_font(font_path, size, role="shout", text=text)
+        if on_art and group.classification != "sfx":
+            # A slanted OCR line can have a very tall bounding box. Its text
+            # advance still bounds the source type size along the line.
+            reference = get_font(font_path, size, role="dialogue", text=text)
+            scales = []
+            for line in group.lines:
+                if not line.text.strip():
+                    continue
+                _, _, lw, lh = line.box
+                if _vertical_cjk_line(line, loose=True):
+                    scales.append(lw)
+                else:
+                    advance = draw.textlength(line.text, font=reference)
+                    if advance > 0:
+                        scales.append(min(lh, size * math.hypot(lw, lh) / advance))
+            source_scale = float(np.median(scales)) if scales else source_line
+            size = min(size, max(8, int(source_scale * 0.65)))
+        font = get_font(font_path, size, role="shout" if group.classification == "sfx" else "dialogue", text=text)
         lines, block, tw, th, tb = text_block(font, max(gw * 1.4, size * 4))
         candidates = [
             (gx + (gw - tw) // 2, gy + gh + pad), (gx + (gw - tw) // 2, gy - th - pad),
@@ -20943,6 +23361,8 @@ def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied
             chosen = box
             break
         if chosen is None:
+            if on_art and group.classification != "sfx":
+                return None
             # Nowhere free: over the lower part of the drawn sound itself.
             chosen = (int(min(max(0, gx + (gw - tw) // 2), max(0, page_w - tw))),
                       int(min(max(0, gy + gh - th), max(0, page_h - th))), int(tw), int(th))
@@ -20950,8 +23370,11 @@ def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied
         draw.multiline_text((x - tb[0], y - tb[1]), block, font=font, fill=(255, 255, 255),
                             spacing=2, align="center", stroke_width=2, stroke_fill=(0, 0, 0))
         label = chosen
-        mode = "sfx_subtitle"
+        mode = "sfx_subtitle" if group.classification == "sfx" else "art_outlined_label"
     else:
+        safe_interior = None
+        if has_light_enc:
+            safe_interior = cv2.erode(enclosure.astype(np.uint8), np.ones((3, 3), np.uint8))
         fill, ink = ((255, 255, 255), (20, 20, 20)) if light else ((24, 24, 24), (245, 245, 245))
         chosen = fallback = None
         for size in range(int(min(40, max(10, source_line * 0.78))), 7, -1):
@@ -20967,6 +23390,18 @@ def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied
                     continue
                 # Smallest font that fits the page is the fallback; a box no taller
                 # than ~2x the source keeps the panel readable around it.
+                if is_real_box and (tw > gw or th > gh):
+                    continue
+                if safe_interior is not None:
+                    # Test the actual text footprint, centred as it will be drawn.
+                    left = min(max(0, gx + (gw - box_w) // 2), page_w - box_w)
+                    top = min(max(0, gy + (gh - box_h) // 2), page_h - box_h)
+                    tx = int(left + (box_w - tw) / 2)
+                    ty = int(top + (box_h - th) / 2)
+                    footprint = (tx, ty, int(tw), int(th))
+                    if (not np.all(safe_interior[ty:ty + math.ceil(th), tx:tx + math.ceil(tw)])
+                            or any(_boxes_overlap(footprint, other) for other in occupied_boxes)):
+                        continue
                 fallback = (font, block, tw, th, tb, box_w, box_h)
                 if box_h <= gh * 2.2:
                     chosen = fallback
@@ -20979,13 +23414,21 @@ def _render_translation_label(page_bgr, original_bgr, group, font_path, occupied
         font, block, tw, th, tb, box_w, box_h = chosen
         x1 = int(min(max(0, gx + (gw - box_w) // 2), max(0, page_w - box_w)))
         y1 = int(min(max(0, gy + (gh - box_h) // 2), max(0, page_h - box_h)))
-        radius = max(4, int(min(box_w, box_h) * 0.18))
-        draw.rounded_rectangle((x1, y1, x1 + box_w, y1 + box_h), radius=radius, fill=fill,
-                               outline=ink, width=2)
-        draw.multiline_text((x1 + (box_w - tw) / 2 - tb[0], y1 + (box_h - th) / 2 - tb[1]), block,
-                            font=font, fill=ink, spacing=2, align="center")
+        if is_real_box:
+            radius = min(20, max(4, int(min(box_w, box_h) * 0.14)))
+            draw.rounded_rectangle((x1, y1, x1 + box_w, y1 + box_h), radius=radius, fill=fill,
+                                   outline=ink, width=2)
+            draw.multiline_text((x1 + (box_w - tw) / 2 - tb[0], y1 + (box_h - th) / 2 - tb[1]), block,
+                                font=font, fill=ink, spacing=2, align="center")
+            mode = "caption_box"
+        elif has_light_enc:
+            # The cleanup pass owns the background. Painting paper behind the label
+            # would also flatten any texture or neighbouring strokes inside this box.
+            draw.multiline_text((x1 + (box_w - tw) / 2 - tb[0], y1 + (box_h - th) / 2 - tb[1]), block,
+                                font=font, fill=(20, 20, 20), spacing=2, align="center",
+                                stroke_width=2, stroke_fill=(255, 255, 255))
+            mode = "balloon_text_fallback"
         label = (x1, y1, int(box_w), int(box_h))
-        mode = "caption_box"
     allowed = np.zeros(page_bgr.shape[:2], np.uint8)
     lx, ly, lw, lh = label
     cv2.rectangle(allowed, (max(0, lx - 3), max(0, ly - 3)),
@@ -21122,6 +23565,7 @@ def _uncovered_source_text_evidence(original_bgr, rendered_bgr, group, cleanup_m
     for line in _cleanup_lines_for_group(group):
         line_id = str((getattr(line, "metadata", None) or {}).get("ocr_line_id") or "")
         x, y, w, h = [int(value) for value in line.box]
+        h_eff = max(1, int(round(_line_true_height(line))))
         x1 = max(0, x)
         y1 = max(0, y)
         x2 = min(width, x + max(1, w))
@@ -21130,34 +23574,52 @@ def _uncovered_source_text_evidence(original_bgr, rendered_bgr, group, cleanup_m
             unmeasured_lines.append(line_id)
             continue
         roi = original_gray[y1:y2, x1:x2]
+        poly = _line_poly_points(line)
+        poly_roi_mask = None
+        if poly is not None and len(poly) >= 3 and np.all(np.isfinite(poly)):
+            cand_mask = np.zeros(roi.shape, dtype=np.uint8)
+            pts = np.round(poly - np.array([x1, y1], dtype=np.float32)).astype(np.int32)
+            cv2.fillPoly(cand_mask, [pts], 255)
+            pad_p = max(2, int(round(0.15 * h_eff)))
+            k_p = pad_p * 2 + 1
+            cand_mask = cv2.dilate(
+                cand_mask,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_p, k_p)),
+                iterations=1,
+            )
+            if int(np.count_nonzero(cand_mask)) >= 8:
+                poly_roi_mask = cand_mask
+        poly_bool = (poly_roi_mask > 0) if poly_roi_mask is not None else None
+        poly_vals = roi[poly_bool] if poly_bool is not None else roi
         # Same foreground rule the component mask uses, so "source text" means
         # the same thing to the gate and to the cleanup it is judging.
-        median = _line_polarity_level(original_gray, line, float(np.median(roi)))
+        median = _line_polarity_level(original_gray, line, float(np.median(poly_vals)))
         contrast = max(
             8.0,
-            float(np.percentile(roi, 80)) - float(np.percentile(roi, 20)),
+            float(np.percentile(poly_vals, 80)) - float(np.percentile(poly_vals, 20)),
         )
-        if median >= 138:
-            foreground = roi <= max(25.0, min(205.0, median - max(16.0, contrast * 0.28)))
-        elif median <= 118:
-            foreground = roi >= min(235.0, max(48.0, median + max(16.0, contrast * 0.28)))
-        else:
-            # Mid-tone backgrounds use the same hat rule as _component_text_mask, so
-            # they are measured instead of being forced to review as "unmeasured".
-            roi_u8 = np.clip(roi, 0, 255).astype(np.uint8)
-            blackhat, tophat = _midtone_hats(roi_u8, h)
-            foreground = (blackhat >= 12) | (tophat >= 12)
+        foreground, _bright_on_light, _bh, _th = _classify_line_foreground(
+            roi, line, median, contrast, poly_mask=poly_bool
+        )
+        if poly_bool is not None:
+            foreground &= poly_bool
         foreground &= ~_box_crossing_foreground(
             original_gray, (x1, y1, x2, y2), median, contrast)
         if sfx_ref_mask is not None and np.any(sfx_ref_mask[y1:y2, x1:x2]):
             foreground = sfx_ref_mask[y1:y2, x1:x2] > 0
+            if poly_bool is not None:
+                foreground &= poly_bool
         protected = getattr(group, "structure_protect_mask", None)
         if isinstance(protected, np.ndarray) and protected.shape == original_gray.shape:
             # Art deliberately kept through the lettering is not leftover source.
             foreground &= ~protected[y1:y2, x1:x2]
         line_total = int(np.count_nonzero(foreground))
+        line_area = max(
+            1,
+            int(np.count_nonzero(poly_bool)) if poly_bool is not None else (x2 - x1) * (y2 - y1),
+        )
         # Punctuation-sized lines ("!", "...") legitimately own few glyph pixels.
-        if line_total < max(8, min(24, int(round(0.03 * (x2 - x1) * (y2 - y1))))):
+        if line_total < max(8, min(24, int(round(0.03 * line_area)))):
             unmeasured_lines.append(line_id)
             continue
         measured = True
@@ -21206,9 +23668,9 @@ def _uncovered_source_text_evidence(original_bgr, rendered_bgr, group, cleanup_m
         largest_inside_unchanged = max(
             largest_inside_unchanged, line_largest_inside_unchanged
         )
-        if line_largest_unmasked >= _glyph_scale_component_area(h):
+        if line_largest_unmasked >= _glyph_scale_component_area(h_eff):
             unmasked_lines.append(line_id)
-        if line_largest >= _glyph_scale_component_area(h):
+        if line_largest >= _glyph_scale_component_area(h_eff):
             uncovered_lines.append(
                 line_id
             )
@@ -21479,8 +23941,19 @@ def _post_render_source_text_check(
     )
     residual = set(source_tokens & final_tokens)
 
+    if removal is None:
+        removal = _uncovered_source_text_evidence(
+            original_bgr,
+            rendered_bgr,
+            group,
+            cleanup_mask,
+        )
+    removal_status = _source_removal_status(group, removal)
+    removal_incomplete = removal_status != SOURCE_REMOVAL_VERIFIED
+    source_cov = float((removal or {}).get("source_text_coverage", 0.0) or 0.0)
+
     script_lang = _script_lang_for_text(group.text)
-    if script_lang:
+    if script_lang and (removal_incomplete or source_cov < 0.99):
         source_script_chars = set(_NON_LATIN_SCRIPT_CHARS_RE.findall(str(group.text or "")))
         if source_script_chars:
             try:
@@ -21497,20 +23970,46 @@ def _post_render_source_text_check(
                 if len(surviving) >= 2 or (len(source_script_chars) <= 3 and len(surviving) >= 1):
                     residual.add("".join(sorted(surviving)))
 
-    # The wide union crop above exists so a source glyph sitting outside the
-    # newly drawn text (a bigger source font, a different wrap) still gets
-    # searched for residue - that coverage must not shrink. But the same wide
-    # crop is what this checker used to validate "does the render match the
-    # expected translation", and that padded region can include art or a
-    # neighbouring line the target text was never drawn into. A second,
-    # independent read scoped to only the box the renderer actually drew the
-    # target text into is the authoritative region for that comparison - the
-    # same "segunda leitura" pattern already used for suspicious source OCR.
-    # A read that fails or comes back empty falls back to the wide-crop text,
-    # which only restores the previous (already-safe) behaviour.
+    # Validate the wide read first; only pay for the tight draw-box RapidOCR read
+    # when the wide read failed language checks or failed to match the expected translation.
     match_text = final_text
+    language_valid, language_reason = validate_translation_text(
+        "",
+        final_text,
+        classification=group.classification,
+        allowed_proper_names=group.detected_proper_names,
+    )
+    source_language_detected = not language_valid and language_reason.startswith(
+        (
+            "mixed_language_tokens:",
+            "residual_english_token:",
+            "residual_inflected_english:",
+            "untranslated_english_text",
+            "untranslated_single_english_token",
+        )
+    )
+    expected_sequence = _ascii_folded_tokens(group.translation)
+    expected_joined = "".join(expected_sequence)
+    observed_tokens = _ascii_folded_tokens(match_text)
+    observed_joined = "".join(observed_tokens)
+    source_tokens_folded = _ascii_folded_tokens(group.text)
+    source_joined = "".join(source_tokens_folded)
+    expected_similarity = max(
+        _ocr_shape_similarity(observed_joined, expected_joined),
+        _ocr_shape_similarity(
+            "".join(sorted(observed_tokens)), "".join(sorted(expected_sequence))
+        ),
+    )
     draw_region = tuple(group.safe_area or group.draw_box or group.box)
-    if draw_region != tuple(region):
+    min_match_bar = 0.95 if len(expected_joined) < 4 else 0.90
+    needs_draw_reread = bool(
+        draw_region != tuple(region)
+        and (
+            source_language_detected
+            or (expected_joined and expected_similarity < min_match_bar)
+        )
+    )
+    if needs_draw_reread:
         dx, dy, dw, dh = draw_region
         dx1 = max(0, int(dx))
         dy1 = max(0, int(dy))
@@ -21529,57 +24028,17 @@ def _post_render_source_text_check(
                 )
                 if draw_text:
                     match_text = draw_text
-
-    language_valid, language_reason = validate_translation_text(
-        "",
-        final_text,
-        classification=group.classification,
-        allowed_proper_names=group.detected_proper_names,
-    )
-    source_language_detected = not language_valid and language_reason.startswith(
-        (
-            "mixed_language_tokens:",
-            "residual_english_token:",
-            "residual_inflected_english:",
-            "untranslated_english_text",
-            "untranslated_single_english_token",
+    if match_text != final_text:
+        observed_tokens = _ascii_folded_tokens(match_text)
+        observed_joined = "".join(observed_tokens)
+        expected_similarity = max(
+            _ocr_shape_similarity(observed_joined, expected_joined),
+            _ocr_shape_similarity(
+                "".join(sorted(observed_tokens)), "".join(sorted(expected_sequence))
+            ),
         )
-    )
-    # Three-way evidence: the source text, the translation that was rendered and
-    # the text this independent pass observed.  A token the language validator
-    # flags is only forgiven when the *expected* translation explains it as OCR
-    # noise (lost accent, inserted or dropped space) and the source text does
-    # not.  The observed output is never replaced by the expected string: it
-    # still has to carry evidence of the translation, and any token the
-    # expectation cannot explain keeps failing.
-    expected_sequence = _ascii_folded_tokens(group.translation)
-    expected_joined = "".join(expected_sequence)
-    # The shape comparison against the expected translation is scoped to the
-    # tight ``match_text`` read (the box actually drawn into), not the wide
-    # union crop: art or a neighbouring line inside that wider padding can
-    # read back as a stray extra glyph (e.g. "NO" -> "RNO") that drags a
-    # correct render's similarity below the bar for no reason connected to
-    # the translation itself.
-    observed_tokens = _ascii_folded_tokens(match_text)
-    observed_joined = "".join(observed_tokens)
-    source_tokens_folded = _ascii_folded_tokens(group.text)
-    source_joined = "".join(source_tokens_folded)
-    expected_similarity = _ocr_shape_similarity(observed_joined, expected_joined)
-    source_similarity = _ocr_shape_similarity(observed_joined, source_joined)
-    # A multi-line balloon's lines are detected independently, and RapidOCR's
-    # detection order does not always match reading order - two lines can come
-    # back swapped even though every word was read correctly.  That is word-order
-    # noise, not a language signal, so it must not sink a correct render below the
-    # match bar.  A sorted, order-independent comparison of the same tokens
-    # recovers the evidence the ordered ratio throws away.
-    expected_similarity = max(
-        expected_similarity,
-        _ocr_shape_similarity(
-            "".join(sorted(observed_tokens)), "".join(sorted(expected_sequence))
-        ),
-    )
     source_similarity = max(
-        source_similarity,
+        _ocr_shape_similarity(observed_joined, source_joined),
         _ocr_shape_similarity(
             "".join(sorted(observed_tokens)), "".join(sorted(source_tokens_folded))
         ),
@@ -21789,8 +24248,14 @@ def _broad_mask_reconstructed(group, metrics):
     the art - door frames included - and the narrow fallback would only trade it
     for the stamp.
     """
+    if metrics.get("mask_valid") is not True:
+        return False
     chosen = str(((getattr(group, "fill_choice", None) or {}) if group is not None else {}).get("chosen") or "")
-    return chosen in {"learned", "surface"} and metrics.get("mask_valid") is True
+    bg_metrics = (getattr(group, "background_metrics", None) or {}) if group is not None else {}
+    fill_source = str(bg_metrics.get("cleanup_fill_source") or metrics.get("inpaint_method") or "")
+    if chosen in {"learned", "surface"} or fill_source in {"learned_texture_fill", "surface_fill"}:
+        return True
+    return fill_source == "harmonic_boundary_fill" and _ring_proven_smooth_surface(bg_metrics)
 
 
 def _enforce_visual_bounds(
@@ -22035,8 +24500,11 @@ def _white_outlined_dark_ink(roi_bgr):
     """(white outline, dark ink) masks when the lettering is dark ink inside a white outline.
 
     Dark ink enclosed by the white footprint is the fill when it is shaped like strokes
-    (area-weighted elongation >= 4) and is a real share (>= 25 %) of the white: the
-    counters of plain white lettering are compact blobs or a tiny share. ``None`` otherwise.
+    (area-weighted elongation >= 4) and is a real share of the white: the counters of
+    plain white lettering are compact blobs or a tiny share. Thick cloud/sticker white
+    outlines around thin serif/CJK strokes can have a lower ink-to-white ratio
+    (0.12-0.25), so those are accepted only when the enclosed dark strokes are strongly
+    elongated (>= 5.0) across multiple components (>= 3). ``None`` otherwise.
     """
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
     val, sat = hsv[:, :, 2], hsv[:, :, 1]
@@ -22045,14 +24513,19 @@ def _white_outlined_dark_ink(roi_bgr):
     edge = np.unique(np.concatenate([outside[0], outside[-1], outside[:, 0], outside[:, -1]]))
     enclosed = ((white == 0) & ~np.isin(outside, edge) & (val <= 70)).astype(np.uint8)
     enclosed_px = int(enclosed.sum())
-    if enclosed_px < 60 or enclosed_px < 0.25 * int(white.sum()):
+    white_px = int(white.sum())
+    if enclosed_px < 60 or enclosed_px < 0.12 * white_px:
         return None
     count, labels, stats, _c = cv2.connectedComponentsWithStats(enclosed, connectivity=8)
     dist = cv2.distanceTransform(enclosed, cv2.DIST_L2, 3)
     areas = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, count)]
     elongation = [a / max(1.0, (2.0 * float(dist[labels == i].max())) ** 2)
                   for i, a in zip(range(1, count), areas)]
-    if not sum(areas) or float(np.average(elongation, weights=areas)) < 4.0:
+    if not sum(areas):
+        return None
+    avg_elong = float(np.average(elongation, weights=areas))
+    min_elong = 5.0 if enclosed_px < 0.25 * white_px else 4.0
+    if avg_elong < min_elong or (enclosed_px < 0.25 * white_px and len(areas) < 3):
         return None
     return white > 0, enclosed > 0
 
@@ -22068,10 +24541,24 @@ def _conflict_is_lettering_outline(original_bgr, group, boundary_conflict):
     y1 = max(0, min(int(l.box[1]) for l in lines) - 8)
     x2 = min(width, max(int(l.box[0] + l.box[2]) for l in lines) + 8)
     y2 = min(height, max(int(l.box[1] + l.box[3]) for l in lines) + 8)
-    if x2 - x1 < 8 or y2 - y1 < 8 or _white_outlined_dark_ink(original_bgr[y1:y2, x1:x2]) is None:
+    if x2 - x1 < 8 or y2 - y1 < 8:
         return False
+    outlined = _white_outlined_dark_ink(original_bgr[y1:y2, x1:x2])
+    if outlined is None:
+        return False
+    white_outline, _ = outlined
     gray = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY)
-    return float(np.median(gray[conflict > 0])) >= 185.0
+    if float(np.median(gray[conflict > 0])) < 185.0:
+        return False
+    # Verify the conflicting pixels actually belong to the proven white outline
+    # (within 2 px), not an unrelated bright art line crossing outside it.
+    roi_conflict = conflict[y1:y2, x1:x2] > 0
+    total_conflict = int(np.count_nonzero(conflict > 0))
+    if total_conflict <= 0:
+        return False
+    outline_band = cv2.dilate(white_outline.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    inside_outline = int(np.count_nonzero(roi_conflict & outline_band))
+    return (inside_outline / float(total_conflict)) >= 0.80
 
 
 def extract_original_lettering_profile(img_bgr, group, box, *, fill_ink=False):
@@ -22121,32 +24608,6 @@ def extract_original_lettering_profile(img_bgr, group, box, *, fill_ink=False):
         | ((sat - bg_sat) >= 34)
         | ((val >= 190) & (bg_gray <= 115))
     )
-    if bg_gray >= 180.0:
-        glyph_mask &= ~((gray >= bg_gray - 18.0) & (sat < 85.0))
-    # Scope to the OCR line boxes and balloon interior when present so panel corners
-    # outside an oval balloon (coloured hair, sky, dark panel gutters) cannot masquerade
-    # as coloured or outlined lettering.
-    lines_for_mask = [ln for ln in (getattr(group, "lines", None) or ()) if getattr(ln, "box", None)]
-    if lines_for_mask:
-        line_scope = np.zeros(glyph_mask.shape, dtype=bool)
-        for ln in lines_for_mask:
-            lx, ly, lw, lh = (int(v) for v in ln.box)
-            rx0 = max(0, lx - x - 6)
-            ry0 = max(0, ly - y - 6)
-            rx1 = min(w, lx + lw - x + 6)
-            ry1 = min(h, ly + lh - y + 6)
-            if rx1 > rx0 and ry1 > ry0:
-                line_scope[ry0:ry1, rx0:rx1] = True
-        scoped = glyph_mask & line_scope
-        if float(np.mean(scoped)) >= 0.006:
-            glyph_mask = scoped
-    enclosure = getattr(group, "light_enclosure_interior", None)
-    if isinstance(enclosure, np.ndarray) and enclosure.shape == img_bgr.shape[:2]:
-        enc_roi = enclosure[y : y + h, x : x + w]
-        if enc_roi.shape == glyph_mask.shape and float(np.mean(enc_roi)) >= 0.40:
-            enc_scoped = glyph_mask & enc_roi
-            if float(np.mean(enc_scoped)) >= 0.006:
-                glyph_mask = enc_scoped
     glyph_ratio = float(np.mean(glyph_mask))
     if glyph_ratio < 0.006:
         return {"confidence": 0.0, "source": "insufficient_pixels"}
@@ -22169,12 +24630,9 @@ def extract_original_lettering_profile(img_bgr, group, box, *, fill_ink=False):
     # into the loose contrast mask) can push a *minority* blue/red sliver over
     # that low floor while black/white ink is still the true majority - that
     # false minority must not outrank the real majority ink color.
-    neutral_present = white_ratio >= 0.15 or (dark_ratio >= 0.18 and bg_gray > 90)
-    red_qualifies = red_ratio >= 0.10 and (not neutral_present or red_ratio > max(white_ratio, dark_ratio))
-    blue_qualifies = blue_ratio >= 0.10 and (not neutral_present or blue_ratio > max(white_ratio, dark_ratio))
     family_candidates = {
-        "red": (red_ratio if red_qualifies else 0.0, red_mask),
-        "blue": (blue_ratio if blue_qualifies else 0.0, blue_mask),
+        "red": (red_ratio if red_ratio >= 0.10 else 0.0, red_mask),
+        "blue": (blue_ratio if blue_ratio >= 0.10 else 0.0, blue_mask),
         # Ink cannot be black on a black backdrop: there the dark pixels of the footprint are the
         # fall-off of a glow, not the lettering (neon-purple white text read as "black").
         "black": (dark_ratio if dark_ratio >= 0.30 and bg_gray > 90 else 0.0, dark_mask),
@@ -22247,13 +24705,7 @@ def extract_original_lettering_profile(img_bgr, group, box, *, fill_ink=False):
                 # boundary cluster even when its colour is uniform. The fill
                 # needs the same: black ink with a grey antialiased fringe is not
                 # grey text outlined in black.
-                c0_lum = 0.114 * float(centers[0][0]) + 0.587 * float(centers[0][1]) + 0.299 * float(centers[0][2])
-                c1_lum = 0.114 * float(centers[1][0]) + 0.587 * float(centers[1][1]) + 0.299 * float(centers[1][2])
-                if bg_gray >= 180.0 and min(c0_lum, c1_lum) <= 105.0 and max(c0_lum, c1_lum) >= 175.0:
-                    dark_k = 0 if c0_lum < c1_lum else 1
-                    dominant_bgr = centers[dark_k]
-                    color_family = "black"
-                elif std_outline <= 55 and band_depth >= 2.0 and fill_depth >= 2.0:
+                if std_outline <= 55 and band_depth >= 2.0 and fill_depth >= 2.0:
                     stroke_present = True
                     stroke_color = tuple(int(v) for v in centers[outline_k].tolist())
                     # White (or black) ink with a coloured glow splits into "core" and "glow"
@@ -22276,26 +24728,21 @@ def extract_original_lettering_profile(img_bgr, group, box, *, fill_ink=False):
                             dominant_bgr = centers[fill_k]
                     else:
                         dominant_bgr = centers[fill_k]
-                        if fill_family in {"white", "black"}:
-                            color_family = fill_family
                     stroke_confidence = round(min(1.0, 0.4 + min(cluster_dist, 200) / 400
                                                   + abs(frac0 - 0.5) * 0.6), 4)
     if fill_ink and color_family == "white" and bg_gray > 90:
         # Thin dark ink inside a wide white outline can be too few pixels for its own k-means
         # cluster (the two clusters both come out white). Dark pixels that are surrounded by the
         # white footprint are the letter's fill, not shading of the art.
-        dark_core = (glyph_mask & (val <= 95)).astype(np.uint8)
+        dark_core = (glyph_mask & (val <= 70)).astype(np.uint8)
         dark_count = int(dark_core.sum())
-        if dark_count >= 50 and dark_count >= 0.04 * int(glyph_mask.sum()):
-            inner_dil = cv2.dilate(dark_core, np.ones((3, 3), np.uint8)) > 0
-            outer_dil = cv2.dilate(dark_core, np.ones((11, 11), np.uint8)) > 0
-            ring = outer_dil & ~inner_dil
-            # The surround must be the outline (clearly lighter than the background, or bright white
-            # when the background is already bright), and it must enclose the dark pixels almost
-            # entirely: a dark outline around white ink touches the page as much as the fill.
-            white_floor = min(235.0, bg_gray + 10.0)
-            ring_white = ring & (val >= 185) & (sat <= 75) & (gray >= white_floor)
-            if int(ring.sum()) and float(ring_white.sum()) / float(ring.sum()) >= 0.65:
+        if dark_count >= 60 and dark_count >= 0.06 * int(glyph_mask.sum()):
+            ring = (cv2.dilate(dark_core, np.ones((5, 5), np.uint8)) > 0) & ~(dark_core > 0)
+            # The surround must be the outline (clearly lighter than the background), and it must
+            # enclose the dark pixels almost entirely: a dark outline around white ink touches the
+            # page as much as the fill.
+            ring_white = ring & (val >= 185) & (sat <= 75) & (gray >= bg_gray + 20)
+            if int(ring.sum()) and float(ring_white.sum()) / float(ring.sum()) >= 0.75:
                 stroke_color = tuple(int(v) for v in np.median(roi[ring_white], axis=0))
                 dominant_bgr = np.median(roi[dark_core > 0], axis=0)
                 color_family = "black"
@@ -22466,6 +24913,53 @@ def _font_cap_ratio(font):
     return float(bottom - top) / size if size > 0 and bottom > top else 0.0
 
 
+def _line_straightened_ink_mask(img_bgr, line, padding=6):
+    """Return ``(mask, box_height)`` for ``line``, straightening tilted polygons via ``warpAffine``."""
+    box_height = _line_true_height(line)
+    if img_bgr is None or not getattr(img_bgr, "size", 0) or box_height <= 0:
+        return None, box_height
+    ang = _line_angle_degrees(line)
+    dims = _polygon_edge_dims(line)
+    if abs(ang) >= 5.0 and dims is not None:
+        poly = _line_poly_points(line)
+        theta = math.radians(ang)
+        u_min, v_min, u_max, v_max = _rotated_bounds_of_polygons([poly], theta)
+        strip_w = max(8, int(math.ceil(u_max - u_min)))
+        strip_h = max(8, int(math.ceil(v_max - v_min)))
+        pad = max(6, int(padding))
+        out_w = strip_w + 2 * pad
+        out_h = strip_h + 2 * pad
+        lx, ly, lw, lh = (int(v) for v in line.box)
+        h_img, w_img = img_bgr.shape[:2]
+        roi_pad = pad + 12
+        rx1 = max(0, lx - roi_pad)
+        ry1 = max(0, ly - roi_pad)
+        rx2 = min(w_img, lx + max(1, lw) + roi_pad)
+        ry2 = min(h_img, ly + max(1, lh) + roi_pad)
+        if rx2 <= rx1 or ry2 <= ry1:
+            return None, box_height
+        src_roi = img_bgr[ry1:ry2, rx1:rx2]
+        c_t, s_t = math.cos(theta), math.sin(theta)
+        matrix = np.array(
+            [
+                [c_t, s_t, rx1 * c_t + ry1 * s_t - u_min + pad],
+                [-s_t, c_t, -rx1 * s_t + ry1 * c_t - v_min + pad],
+            ],
+            dtype=np.float32,
+        )
+        strip = cv2.warpAffine(
+            src_roi,
+            matrix,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        mask, _ = _glyph_ink_mask(strip, (pad, pad, strip_w, strip_h), padding=padding)
+        return mask, box_height
+    mask, _ = _glyph_ink_mask(img_bgr, line.box, padding=padding)
+    return mask, float(line.box[3])
+
+
 def _source_ink_cap_height(img_bgr, group):
     """Median ink height of the source's text lines in pixels, or 0 when it is not trustworthy.
 
@@ -22474,8 +24968,7 @@ def _source_ink_cap_height(img_bgr, group):
     """
     heights = []
     for line in getattr(group, "lines", None) or []:
-        box_height = float(line.box[3])
-        mask, _ = _glyph_ink_mask(img_bgr, line.box)
+        mask, box_height = _line_straightened_ink_mask(img_bgr, line)
         if mask is None or box_height <= 0:
             continue
         rows = np.where(mask.any(axis=1))[0]
@@ -22953,7 +25446,13 @@ def typography_profile_for_region(img_bgr, group, box, *, style=None):
             (family == "white" and luminance < 150)
             or (family == "black" and luminance > 105)
         )
-        if consistent and (chromatic or abs(luminance - bg_brightness) >= 45.0):
+        light_bg_neutral_ok = True
+        if not chromatic and bg_brightness >= 180.0:
+            if family == "white" or luminance >= 140.0:
+                light_bg_neutral_ok = bool(lettering.get("stroke_present"))
+            else:
+                light_bg_neutral_ok = (bg_brightness - luminance) >= 75.0
+        if consistent and light_bg_neutral_ok and (chromatic or abs(luminance - bg_brightness) >= 45.0):
             profile["fill_color"] = source_rgb
             profile["source_text_color_confident"] = True
             # Apply the measured outline without ever weakening an intentional
@@ -22977,8 +25476,57 @@ def typography_profile_for_region(img_bgr, group, box, *, style=None):
         low, high = min(fill_lum, bg_lum), max(fill_lum, bg_lum)
         stroke_is_blend = (high - low) >= 60 and low + 15 < stroke_lum < high - 15
     profile["stroke_is_antialias_blend"] = bool(stroke_is_blend)
-    if stroke_is_blend and not _stylized:
+    # On saturated light-colored art (e.g. pastel/yellow panels), dark lettering
+    # often has a crisp thin white outline whose immediate 1px boundary samples
+    # as grey anti-aliasing between black ink and bright art. Check for a real
+    # low-saturation white halo around the dark ink before discarding the stroke.
+    light_colored_white_halo = False
+    if (
+        stroke_is_blend
+        and not _stylized
+        and lettering.get("stroke_present")
+        and style is not None
+        and getattr(style, "name", "") == "light_colored"
+        and float(getattr(style, "saturation", 0.0) or 0.0) >= 28.0
+        and img_bgr is not None
+        and getattr(img_bgr, "size", 0)
+    ):
+        bx, by, bw, bh = (int(v) for v in box)
+        h_img, w_img = img_bgr.shape[:2]
+        x1, y1 = max(0, bx), max(0, by)
+        x2, y2 = min(w_img, bx + bw), min(h_img, by + bh)
+        patch = img_bgr[y1:y2, x1:x2]
+        if patch.size:
+            hsv_p = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            dark_ink = (hsv_p[:, :, 2] <= 85).astype(np.uint8)
+            if int(np.count_nonzero(dark_ink)) >= 20:
+                near_ring = cv2.dilate(dark_ink, np.ones((7, 7), np.uint8)) > 0
+                near_ring &= dark_ink == 0
+                outer = ~cv2.dilate(dark_ink, np.ones((15, 15), np.uint8)).astype(bool)
+                white_px = (hsv_p[:, :, 2] >= 238) & (hsv_p[:, :, 1] <= 22)
+                near_w = float(np.mean(white_px[near_ring])) if np.any(near_ring) else 0.0
+                outer_w = float(np.mean(white_px[outer])) if np.any(outer) else 0.0
+                if near_w >= 0.18 and near_w >= outer_w + 0.10:
+                    light_colored_white_halo = True
+                    profile["stroke_color"] = (255, 255, 255)
+                    profile["stroke_width"] = max(1, min(2, int(lettering.get("stroke_width") or 1)))
+                    profile["source_stroke_confident"] = True
+    if stroke_is_blend and not _stylized and not light_colored_white_halo:
         profile["stroke_width"] = 0
+    if (
+        profile.get("source_text_color_confident")
+        and str(lettering.get("color_family") or "") in {"white", "black", "neutral"}
+        and not lettering.get("measured_neutral_glow")
+        and (stroke_is_blend or not lettering.get("stroke_present"))
+        and not light_colored_white_halo
+    ):
+        # When the source ink colour is confidently plain lettering with no real
+        # measured outline or glow, clear stylized preset borders/glows too.
+        profile["stroke_width"] = 0
+        profile["stroke_color"] = tuple(profile.get("fill_color") or (255, 255, 255))
+        profile["glow_color"] = None
+        profile["glow_strength"] = 0
+        profile["plain_lettering"] = True
     # Only as a pair with the measured fill: when the fill was refused the
     # fill/outline split itself is suspect (it can come out inverted).
     if (
@@ -23084,14 +25632,8 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
     aspect = float(w) / max(1.0, float(h))
     source_line_count = len(getattr(group, "lines", []) or [])
     compact_letters = re.sub(r"[^A-Z]", "", _ascii_fold(text).upper())
-    in_balloon_enclosure = bool(
-        str(getattr(group, "background_type", "") or "") in {"white_balloon", "dark_balloon"}
-        or getattr(group, "inside_balloon_like_region", False)
-        or getattr(group, "light_enclosure_interior", None) is not None
-    )
     display_geometry = (
-        not in_balloon_enclosure
-        and h >= 120
+        h >= 120
         and len(compact_letters) >= 10
         and (
             source_line_count >= 2
@@ -23099,7 +25641,7 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
             or aspect >= 1.6
         )
     )
-    open_caption = not in_balloon_enclosure and (
+    open_caption = (
         classification in {"narration", "caption", "system", "thought"}
         or aspect >= 3.2
         or display_geometry
@@ -23156,24 +25698,6 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
             base["glow_color"] = tuple(lettering["glow_color"])
             base["glow_strength"] = int(lettering.get("glow_strength") or 0)
         color_family = str(lettering.get("color_family") or "")
-        if color_family in {"red", "blue"} and _dark_ink_on_light_background(lettering):
-            # Dark blue/red ink in a light box (a plain narration caption or maroon dialogue) has no
-            # luminous lettering to reproduce: the measured colour is applied later, with the ordinary
-            # dialogue style.
-            base.update({
-                "visual_class": "balloon_dialogue",
-                "font_class": "comic_sans_style",
-                "fill_color": (32, 28, 38),
-                "stroke_color": (250, 250, 252),
-                "stroke_width": 1,
-                "glow_color": None,
-                "glow_strength": 0,
-                "shadow_color": None,
-                "shadow_offset": (0, 0),
-                "font_size_scale": 0.78,
-                "plain_lettering": True,
-            })
-            return base
         if color_family == "red" and open_caption:
             base.update({
                 "visual_class": "dramatic_red_display",
@@ -23190,6 +25714,23 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
                 "content_width_ratio": 0.88,
                 "line_height_scale": 0.9,
                 "selected_font_role": "shout",
+            })
+            return base
+        if color_family == "blue" and open_caption and _dark_ink_on_light_background(lettering):
+            # Dark blue ink in a light box (a plain narration caption) has no luminous lettering to
+            # reproduce: the measured colour is applied later, with the ordinary dialogue style.
+            base.update({
+                "visual_class": "balloon_dialogue",
+                "font_class": "comic_sans_style",
+                "fill_color": (32, 28, 38),
+                "stroke_color": (250, 250, 252),
+                "stroke_width": 1,
+                "glow_color": None,
+                "glow_strength": 0,
+                "shadow_color": None,
+                "shadow_offset": (0, 0),
+                "font_size_scale": 0.78,
+                "plain_lettering": True,
             })
             return base
         if color_family == "blue" and open_caption:
@@ -23212,7 +25753,7 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
             return base
         if (
             open_caption
-            and color_family in {"black", "white", "neutral"}
+            and color_family in {"black", "white"}
             and not lettering.get("measured_neutral_glow")
             and float(lettering.get("glyph_occupancy") or 0.0) >= 0.08
         ):
@@ -23220,9 +25761,7 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
             # black-on-white or white-on-black, no colored glow. Which side is
             # the fill vs the outline follows the majority ink color detected
             # above, not a fixed preset.
-            dom_bgr = lettering.get("dominant_bgr") or (240, 240, 240)
-            dom_luma = 0.114 * dom_bgr[0] + 0.587 * dom_bgr[1] + 0.299 * dom_bgr[2]
-            is_black_ink = color_family == "black" or (color_family == "neutral" and dom_luma <= 125.0)
+            is_black_ink = color_family == "black"
             base.update({
                 "visual_class": "ink_display",
                 "font_class": "tall_display",

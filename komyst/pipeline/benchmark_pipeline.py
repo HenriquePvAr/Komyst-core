@@ -3128,9 +3128,11 @@ def run_benchmark(args):
     }
     smart_split_seconds = 0.0
     smart_split_contact_sheet = output_folder / "smart_split_contact_sheet.jpg"
+    # Sources collected over HTTP (no browser viewer) report no viewer images; the
+    # downloaded strip still needs the split, so the image count stands in.
     should_rebuild_pages = bool(
         config.SMART_WEBTOON_PDF_SPLIT
-        and download_report.get("viewer_image_count")
+        and (download_report.get("viewer_image_count") or download_report.get("total_downloaded"))
         and download_report.get("requires_smart_split", True)
     )
     if should_rebuild_pages:
@@ -5341,6 +5343,7 @@ def _retry_layout_overflow_translations(
         candidate = str(candidate or "").strip()
         if not candidate:
             continue
+        prev_candidate = getattr(group, "translation_candidate", "")
         apply_group_translations([group], [candidate])
         shorter = len(group.translation) <= max(1, len(previous))
         accepted = bool(group.translation_valid and shorter)
@@ -5376,6 +5379,7 @@ def _retry_layout_overflow_translations(
             retried += 1
         else:
             group.translation = previous
+            group.translation_candidate = prev_candidate
             group.translation_valid = True
             group.translation_validation_reason = "layout_retry_rejected"
     return retried
@@ -5447,6 +5451,8 @@ def _retry_residual_source_translations(groups, translator, retry_records, force
         candidate = str(candidate or "").strip()
         if not candidate:
             continue
+        prev_candidate = getattr(group, "translation_candidate", "")
+        prev_reason = getattr(group, "translation_validation_reason", "")
         apply_group_translations([group], [candidate])
         survived = [token for token in residual if _letters(token) and _letters(token) in _letters(group.translation)]
         accepted = bool(group.translation_valid and not survived)
@@ -5463,7 +5469,9 @@ def _retry_residual_source_translations(groups, translator, retry_records, force
             retried += 1
         else:
             group.translation = previous
+            group.translation_candidate = prev_candidate
             group.translation_valid = True
+            group.translation_validation_reason = prev_reason
     return retried
 
 
@@ -5557,6 +5565,27 @@ def _resolve_layout_overflow_before_settlement(
                 break
             retried_total += retried
             attempts += 1
+        if retried_total and state.get("_preflight_render", {}).get("signature") != _translation_render_signature(state["groups"]):
+            preflight_capture = {}
+            preflight_timings = {}
+            preflight_result = render_analyzed_image(
+                state["original_bgr"],
+                state.get("raw_lines", []),
+                state["candidates"],
+                state["groups"],
+                font_path=config.FONT_PATH,
+                page_index=state["index"],
+                image_path=state["image_path"],
+                stage_timings=preflight_timings,
+                capture=preflight_capture,
+                flux_error_dir=_flux_error_directory(state),
+            )
+            state["_preflight_render"] = {
+                "signature": _translation_render_signature(state["groups"]),
+                "result": preflight_result,
+                "capture": preflight_capture,
+                "timings": preflight_timings,
+            }
         return retried_total
 
     pending = [state for state in page_states if state.get("status") != "completed"]

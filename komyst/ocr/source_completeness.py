@@ -84,7 +84,7 @@ def fold_tokens(text):
 
     normalized = unicodedata.normalize("NFKD", str(text or ""))
     folded = "".join(char for char in normalized if not unicodedata.combining(char))
-    return re.findall(r"[A-Z']+", folded.upper())
+    return re.findall(r"[A-Z\u0400-\u04FF']+", folded.upper())
 
 
 def compact(text):
@@ -141,6 +141,18 @@ def _represented_token_forms(source_stream, downstream_streams, max_run=4):
 
 def discard_is_explained(reason):
     return str(reason or "") in KNOWN_DISCARD_REASONS
+
+
+def _normalize_source_for_completeness(text, downstream_has_cyrillic):
+    """Align raw OCR lookalikes with Cyrillic group text using the canonical repairer."""
+
+    raw = str(text or "")
+    if not downstream_has_cyrillic or not raw:
+        return raw
+    from komyst.ocr.ocr_engine import _normalize_russian_ocr_homoglyphs
+
+    normalized = _normalize_russian_ocr_homoglyphs("Я " + raw)
+    return normalized[2:] if normalized.startswith("Я ") else normalized
 
 
 def _snapshot_text(snapshot):
@@ -301,13 +313,28 @@ def check(
         fold_tokens(downstream_text),
         fold_tokens(" ".join(_downstream_text(line) for line in downstream_lines)),
     ]
+    downstream_combined = " ".join(
+        part
+        for part in (
+            str(downstream_text or ""),
+            " ".join(_downstream_text(line) for line in downstream_lines),
+        )
+        if part
+    )
+    downstream_has_cyrillic = bool(re.search(r"[\u0400-\u04FF]", downstream_combined))
 
     expected = {}
     source_stream = []
+    normalized_source_texts = []
     for line in source_lines:
         line_id = str(line.get("line_id") or "")
-        source_stream.extend(fold_tokens(_snapshot_text(line)))
-        for token in meaningful_tokens(_snapshot_text(line)):
+        expected_text = _normalize_source_for_completeness(
+            _snapshot_text(line),
+            downstream_has_cyrillic,
+        )
+        normalized_source_texts.append((line, line_id, expected_text))
+        source_stream.extend(fold_tokens(expected_text))
+        for token in meaningful_tokens(expected_text):
             expected.setdefault(token, []).append(line_id)
 
     present = _represented_token_forms(source_stream, downstream_streams)
@@ -334,10 +361,10 @@ def check(
         + [line.get("bbox") for line in downstream_lines]
     )
     uncovered = [
-        str(line.get("line_id") or "")
-        for line in source_lines
-        if meaningful_tokens(_snapshot_text(line))
-        and not discard_is_explained(discards.get(str(line.get("line_id") or "")))
+        line_id
+        for line, line_id, expected_text in normalized_source_texts
+        if meaningful_tokens(expected_text)
+        and not discard_is_explained(discards.get(line_id))
         and not _covers(downstream_box, _box(line.get("bbox")))
     ]
 

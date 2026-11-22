@@ -240,49 +240,62 @@ def _has_crossing_boundary_structure(gray: np.ndarray, target: np.ndarray) -> bo
     target = np.asarray(target, dtype=bool)
     if not target.any():
         return False
-    gx = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3) / 8.0
-    gy = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3) / 8.0
     if _has_collinear_edge_bridge(gray, target):
         return True
+    gray_f = gray.astype(np.float32)
+    gx = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3) / 8.0
     ys, xs = np.where(target)
+    ys_f = ys.astype(np.float64)
+    xs_f = xs.astype(np.float64)
     height, width = target.shape
     for angle in np.deg2rad(np.arange(0, 180, 15, dtype=np.float32)):
         along_x, along_y = float(np.cos(angle)), float(np.sin(angle))
         normal_x, normal_y = -along_y, along_x
-        along = xs * along_x + ys * along_y
-        across = np.rint(xs * normal_x + ys * normal_y).astype(np.int32)
-        paired_bins = 0
-        for band in np.unique(across):
-            selected = across == band
-            span = along[selected]
-            if span.size < 3 or float(np.ptp(span)) < 4.0:
-                continue
-            start_s, end_s = float(span.min() - 2.0), float(span.max() + 2.0)
-            center_x = float(band) * normal_x
-            center_y = float(band) * normal_y
-            points = (
-                (int(round(center_x + start_s * along_x)),
-                 int(round(center_y + start_s * along_y))),
-                (int(round(center_x + end_s * along_x)),
-                 int(round(center_y + end_s * along_y))),
-            )
-            (x0, y0), (x1, y1) = points
-            if not (0 <= x0 < width and 0 <= y0 < height
-                    and 0 <= x1 < width and 0 <= y1 < height):
-                continue
-            first_gx, first_gy = float(gx[y0, x0]), float(gy[y0, x0])
-            second_gx, second_gy = float(gx[y1, x1]), float(gy[y1, x1])
-            first = first_gx * normal_x + first_gy * normal_y
-            second = second_gx * normal_x + second_gy * normal_y
-            first_mag = float(np.hypot(first_gx, first_gy))
-            second_mag = float(np.hypot(second_gx, second_gy))
-            if (abs(first) >= 8.0 and abs(second) >= 8.0
-                    and abs(first) >= 0.85 * first_mag
-                    and abs(second) >= 0.85 * second_mag
-                    and first * second > 0):
-                paired_bins += 1
-                if paired_bins >= 2:
-                    return True
+        along = xs_f * along_x + ys_f * along_y
+        across = np.rint(xs_f * normal_x + ys_f * normal_y).astype(np.int32)
+        across_min = int(across.min())
+        n_bins = int(across.max()) - across_min + 1
+        shifted = across - across_min
+        counts = np.bincount(shifted, minlength=n_bins)
+        bin_min = np.full(n_bins, np.inf, dtype=np.float64)
+        bin_max = np.full(n_bins, -np.inf, dtype=np.float64)
+        np.minimum.at(bin_min, shifted, along)
+        np.maximum.at(bin_max, shifted, along)
+        valid = (counts >= 3) & ((bin_max - bin_min) >= 4.0)
+        if not np.any(valid):
+            continue
+        valid_idx = np.flatnonzero(valid)
+        bands = (valid_idx + across_min).astype(np.float64)
+        start_s = bin_min[valid_idx] - 2.0
+        end_s = bin_max[valid_idx] + 2.0
+        center_x = bands * normal_x
+        center_y = bands * normal_y
+        x0 = np.rint(center_x + start_s * along_x).astype(np.int32)
+        y0 = np.rint(center_y + start_s * along_y).astype(np.int32)
+        x1 = np.rint(center_x + end_s * along_x).astype(np.int32)
+        y1 = np.rint(center_y + end_s * along_y).astype(np.int32)
+        in_bounds = (
+            (x0 >= 0) & (x0 < width) & (y0 >= 0) & (y0 < height)
+            & (x1 >= 0) & (x1 < width) & (y1 >= 0) & (y1 < height)
+        )
+        if not np.any(in_bounds):
+            continue
+        x0, y0, x1, y1 = x0[in_bounds], y0[in_bounds], x1[in_bounds], y1[in_bounds]
+        first_gx, first_gy = gx[y0, x0], gy[y0, x0]
+        second_gx, second_gy = gx[y1, x1], gy[y1, x1]
+        first = first_gx * normal_x + first_gy * normal_y
+        second = second_gx * normal_x + second_gy * normal_y
+        first_mag = np.hypot(first_gx, first_gy)
+        second_mag = np.hypot(second_gx, second_gy)
+        paired = (
+            (np.abs(first) >= 8.0) & (np.abs(second) >= 8.0)
+            & (np.abs(first) >= 0.85 * first_mag)
+            & (np.abs(second) >= 0.85 * second_mag)
+            & ((first * second) > 0.0)
+        )
+        if int(np.count_nonzero(paired)) >= 2:
+            return True
     return False
 
 
@@ -430,25 +443,28 @@ def harmonic_boundary_fill(
     if polarity not in _POLARITIES:
         raise ValueError("harmonic_polarity_invalid")
 
-    target = mask_input > 0
-    protected = np.zeros(target.shape, dtype=bool)
+    h, w = image.shape[:2]
+    protected_input = None
     if protected_art_mask is not None:
         protected_input = np.asarray(protected_art_mask)
-        if protected_input.shape != target.shape:
+        if protected_input.shape != (h, w):
             raise ValueError("harmonic_protected_mask_shape_mismatch")
-        protected = protected_input > 0
-    possible_contamination = np.zeros(target.shape, dtype=bool)
+    contamination_input = None
     contamination_was_supplied = possible_contamination_mask is not None
     if contamination_was_supplied:
         contamination_input = np.asarray(possible_contamination_mask)
-        if contamination_input.shape != target.shape:
+        if contamination_input.shape != (h, w):
             raise ValueError("harmonic_contamination_mask_shape_mismatch")
-        possible_contamination = contamination_input > 0
 
     candidate = image.copy()
-    h, w = target.shape
-    target_y, target_x = np.where(target)
-    if target_y.size == 0:
+    if mask_input.dtype == np.uint8:
+        mask_u8 = mask_input
+    elif mask_input.dtype == np.bool_:
+        mask_u8 = mask_input.view(np.uint8)
+    else:
+        mask_u8 = (mask_input > 0).view(np.uint8)
+    bx, by, bw, bh = cv2.boundingRect(mask_u8)
+    if bw == 0 or bh == 0:
         return {
             "candidate_bgr": candidate,
             "status": "no_op",
@@ -466,24 +482,38 @@ def harmonic_boundary_fill(
             "runtime_ms": (time.perf_counter() - started) * 1000.0,
         }
 
-    if (target_y.min() == 0 or target_x.min() == 0
-            or target_y.max() == h - 1 or target_x.max() == w - 1):
+    if by == 0 or bx == 0 or by + bh == h or bx + bw == w:
+        authorized_px = int(np.count_nonzero(mask_u8[by:by + bh, bx:bx + bw]))
         return _rejected_result(
-            candidate, image, started, target, protected, 0,
+            candidate, image, started, authorized_px, 0,
             "mask_touches_image_border", classification=class_metadata,
         )
 
     # Include an explicit safety collar around the write mask. The extra 1 px
     # is required for the 4-neighbour finite-difference stencil.
     padding = max(2, int(contamination_band_px) + 1)
-    x0 = max(0, int(target_x.min()) - padding)
-    x1 = min(w, int(target_x.max()) + padding + 1)
-    y0 = max(0, int(target_y.min()) - padding)
-    y1 = min(h, int(target_y.max()) + padding + 1)
+    x0 = max(0, int(bx) - padding)
+    x1 = min(w, int(bx + bw) + padding)
+    y0 = max(0, int(by) - padding)
+    y1 = min(h, int(by + bh) + padding)
     roi = np.s_[y0:y1, x0:x1]
-    local_target = target[roi]
-    local_protected = protected[roi]
-    local_possible = possible_contamination[roi].copy()
+    local_target = mask_u8[roi] > 0
+    local_protected = (
+        protected_input[roi] > 0 if protected_input is not None
+        else np.zeros(local_target.shape, dtype=bool)
+    )
+    local_possible = (
+        (contamination_input[roi] > 0).copy() if contamination_input is not None
+        else np.zeros(local_target.shape, dtype=bool)
+    )
+    caller_suspect = (
+        (contamination_input[roi] > 0) & ~local_target
+        if contamination_input is not None
+        else np.zeros(local_target.shape, dtype=bool)
+    )
+    caller_contamination_pixels = (
+        int(np.count_nonzero(contamination_input)) if contamination_input is not None else 0
+    )
     local_image = image[roi]
     kernel = np.ones((3, 3), dtype=np.uint8)
     target_halo = cv2.dilate(local_target.astype(np.uint8), kernel, iterations=1) > 0
@@ -512,7 +542,6 @@ def harmonic_boundary_fill(
             (~local_target).astype(np.uint8), cv2.DIST_L2, 3)
     else:  # pragma: no cover - target is non-empty by construction
         distance_to_target = np.full(local_target.shape, np.inf, np.float32)
-    caller_suspect = possible_contamination[roi] & ~local_target
     reference_ring = (
         ~local_target & ~local_protected
         & (distance_to_target >= 3.0) & (distance_to_target <= 8.0)
@@ -592,9 +621,9 @@ def harmonic_boundary_fill(
     if boundary_count == 0:
         reasons.append("no_trusted_dirichlet_boundary")
         return _metadata_result(
-            candidate, image, started, target, protected, False, 0, float("inf"),
+            candidate, image, started, local_target, local_protected, False, 0, float("inf"),
             solve_domain, known_boundary, boundary_stats, reasons,
-            contamination_was_supplied, int(np.count_nonzero(possible_contamination)),
+            contamination_was_supplied, caller_contamination_pixels,
             int(np.count_nonzero(suspect_domain)), (x0, y0, x1, y1),
             boundary_evidence=boundary_evidence,
             classification=class_metadata,
@@ -606,9 +635,9 @@ def harmonic_boundary_fill(
     if not np.any(solve_domain):
         reasons.append("no_unprotected_target_pixels")
         return _metadata_result(
-            candidate, image, started, target, protected, True, 0, 0.0,
+            candidate, image, started, local_target, local_protected, True, 0, 0.0,
             solve_domain, known_boundary, boundary_stats, reasons,
-            contamination_was_supplied, int(np.count_nonzero(possible_contamination)),
+            contamination_was_supplied, caller_contamination_pixels,
             int(np.count_nonzero(suspect_domain)), (x0, y0, x1, y1),
             boundary_evidence=boundary_evidence,
             classification=class_metadata,
@@ -621,8 +650,8 @@ def harmonic_boundary_fill(
     # Seed unknowns with the trusted boundary mean, then solve each channel
     # independently. Red-black ordering is deterministic and substantially
     # accelerates convergence over Jacobi for long OCR masks.
-    field = local_image.astype(np.float64)
-    seed = np.mean(trusted_values.astype(np.float64), axis=0)
+    field = local_image.astype(np.float32)
+    seed = np.mean(trusted_values.astype(np.float64), axis=0).astype(np.float32)
     field[solve_domain] = seed
     yy, xx = np.indices(solve_domain.shape)
     checker = (yy + xx) & 1
@@ -634,30 +663,26 @@ def harmonic_boundary_fill(
     # 4-neighbour mean with edge replication (identical to np.pad(mode="edge")),
     # as one OpenCV filter over the whole ROI instead of padded copies and
     # boolean fancy indexing per sweep (~50 ms per iteration on a caption).
-    # float32 in place; convergence is checked every 4th sweep (it can only stop
-    # later, i.e. more converged, than a per-sweep check).
+    # float32 in place with a single reusable scratch buffer; convergence is checked
+    # every 4th sweep (it can only stop later, i.e. more converged, than per-sweep).
     cross = np.array([[0.0, 0.25, 0.0], [0.25, 0.0, 0.25], [0.0, 0.25, 0.0]], np.float32)
-    field = field.astype(np.float32)
     even_weight = (omega * active_even.astype(np.float32))[..., None]
     odd_weight = (omega * active_odd.astype(np.float32))[..., None]
     domain_weight = solve_domain.astype(np.float32)[..., None]
-    shape = field.shape
-
-    def _neighbor_mean(values):
-        return cv2.filter2D(values, -1, cross, borderType=cv2.BORDER_REPLICATE).reshape(shape)
+    delta = np.empty_like(field)
 
     for iterations in range(1, int(max_iterations) + 1):
-        delta = _neighbor_mean(field)
+        cv2.filter2D(field, -1, cross, dst=delta, borderType=cv2.BORDER_REPLICATE)
         delta -= field
         delta *= even_weight
         field += delta
-        delta = _neighbor_mean(field)
+        cv2.filter2D(field, -1, cross, dst=delta, borderType=cv2.BORDER_REPLICATE)
         delta -= field
         delta *= odd_weight
         field += delta
         if iterations % 4 and iterations != int(max_iterations):
             continue
-        delta = _neighbor_mean(field)
+        cv2.filter2D(field, -1, cross, dst=delta, borderType=cv2.BORDER_REPLICATE)
         delta -= field
         np.abs(delta, out=delta)
         delta *= domain_weight
@@ -676,9 +701,9 @@ def harmonic_boundary_fill(
         reasons.append("solver_did_not_converge")
     accepted = converged and not reasons
     return _metadata_result(
-        candidate, image, started, target, protected, converged, iterations,
+        candidate, image, started, local_target, local_protected, converged, iterations,
         residual_linf, solve_domain, known_boundary, boundary_stats, reasons,
-        contamination_was_supplied, int(np.count_nonzero(possible_contamination)),
+        contamination_was_supplied, caller_contamination_pixels,
         int(np.count_nonzero(suspect_domain)), (x0, y0, x1, y1), accepted=accepted,
         boundary_evidence=boundary_evidence,
         classification=class_metadata,
@@ -689,28 +714,37 @@ def harmonic_boundary_fill(
     )
 
 
-def _rejected_result(candidate, source, started, target, protected, suspect_count, reason,
+def _rejected_result(candidate, source, started, authorized_pixels, suspect_count, reason,
                      *, classification=None):
     return _metadata_result(
-        candidate, source, started, target, protected, False, 0, float("inf"),
-        np.zeros(target.shape, bool), np.zeros(target.shape, bool),
+        candidate, source, started, None, None, False, 0, float("inf"),
+        np.zeros((0, 0), bool), np.zeros((0, 0), bool),
         {"sample_count": 0, "median_bgr": None, "std_bgr": None,
          "luminance_p10_p50_p90": None, "edge_pixels": 0, "edge_fraction": 0.0},
         [reason], False, int(suspect_count), 0, None,
+        authorized_pixels=int(authorized_pixels),
         classification=classification,
     )
 
 
 def _metadata_result(
-    candidate, source, started, target, protected, converged, iterations, residual_linf,
+    candidate, source, started, local_target, local_protected, converged, iterations, residual_linf,
     solve_domain, known_boundary, boundary_stats, reasons, contamination_supplied,
     contamination_pixels, suspect_pixels, roi, *, accepted=False,
+    authorized_pixels=None,
     boundary_evidence=None, structural_crossing=False, structural_reason=None,
     classification=None, soft_edge_diagnostic=None,
 ):
-    changed = np.any(candidate != source, axis=2)
-    changed_pixels = int(np.count_nonzero(changed & ~target))
-    protected_changed = int(np.count_nonzero(changed & protected))
+    if roi is not None and local_target is not None:
+        x0, y0, x1, y1 = roi
+        changed = np.any(candidate[y0:y1, x0:x1] != source[y0:y1, x0:x1], axis=2)
+        changed_pixels = int(np.count_nonzero(changed & ~local_target))
+        protected_changed = int(np.count_nonzero(changed & local_protected)) if local_protected is not None else 0
+        auth_px = int(np.count_nonzero(local_target)) if authorized_pixels is None else int(authorized_pixels)
+    else:
+        changed_pixels = 0
+        protected_changed = 0
+        auth_px = 0 if authorized_pixels is None else int(authorized_pixels)
     return {
         "candidate_bgr": candidate,
         "status": "accepted" if accepted else ("review_required" if reasons else "rejected"),
@@ -718,7 +752,7 @@ def _metadata_result(
         "converged": bool(converged),
         "iterations": int(iterations),
         "residual_linf": float(residual_linf),
-        "authorized_pixels": int(np.count_nonzero(target)),
+        "authorized_pixels": auth_px,
         "computational_unknown_pixels": int(np.count_nonzero(solve_domain)),
         "dirichlet_boundary": boundary_stats,
         "boundary_evidence": boundary_evidence or {},

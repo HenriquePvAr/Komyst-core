@@ -81,8 +81,13 @@ _SFX_WORDS = frozenset({
     "TSK", "TCH", "PFF", "PFFT", "SHH", "PSST", "HMPH", "BRR", "TSS", "MMM", "HMM",
 })
 
-_VOWELS = frozenset("AEIOUY")
-_URL_RE = re.compile(r"(https?://|www\.|\b[a-z0-9][a-z0-9-]*\.(com|net|org|io|br|co|us|xyz|info|gg)\b)", re.I)
+_VOWELS = frozenset("AEIOUYАЕЁИОУЫЭЮЯ")
+_URL_RE = re.compile(r"(https?://|www\.|\b[a-z0-9][a-z0-9-]*\.(com|net|org|io|br|co|us|xyz|info|gg|be|me|ly|tv|ru)\b)", re.I)
+_FULL_URL_RE = re.compile(r"(?:https?://\S+|www\.\S+|\b[a-z0-9][a-z0-9-]*\.(?:com|net|org|io|br|co|us|xyz|info|gg|be|me|ly|tv)(?:/\S*)?\b)", re.I)
+_URL_FRAGMENT_RE = re.compile(
+    r"^(?:https?:/?/?\S*|/[a-z0-9][a-z0-9-]*\.(?:com|net|org|io|br|co|us|xyz|info|gg|be|me|ly|tv|ru)(?:/\S*)?)$",
+    re.I,
+)
 _CREDIT_RE = re.compile(
     r"\b(scan(lation|s)?|translat(ed|or|ion|ions)|traduz(ido|ao|ção)|edit(ed|or|ing)?|"
     r"typeset(ter|ting)?|redraw(er)?|clean(er|ing)?|proofread(er)?|raw\s?provider|uploader|"
@@ -135,7 +140,7 @@ def _compact_alnum(text: str) -> str:
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"[A-Za-zÀ-ÿ']+", str(text or ""))
+    return re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", str(text or ""), flags=re.UNICODE)
 
 
 def _is_real_word(token: str) -> bool:
@@ -144,14 +149,27 @@ def _is_real_word(token: str) -> bool:
     if len(upper) < 3 or upper in _SFX_WORDS:
         return False
     if not any(ch in _VOWELS for ch in upper):
-        return False
+        if not re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", upper):
+            return False
     if len(set(upper)) <= 1:  # "AAAA"
         return False
     return True
 
 
 def looks_like_url(text: str) -> bool:
-    return bool(_URL_RE.search(str(text or "")))
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    compact_url = re.sub(r"(https?:/)\s+(/)", r"\1\2", raw, flags=re.I)
+    if _URL_FRAGMENT_RE.fullmatch(compact_url):
+        return True
+    if not _URL_RE.search(compact_url):
+        return False
+    remainder = _FULL_URL_RE.sub(" ", compact_url)
+    rem_words = _words(remainder)
+    # Multi-word story/narration text that merely contains an embedded URL
+    # must still translate the surrounding prose rather than suppressing the box.
+    return len(rem_words) <= 1 and sum(len(w) for w in rem_words) <= 5
 
 
 # A staff roll in mixed case, role glued to the name or before a colon:
@@ -525,7 +543,11 @@ def weak_label_semantic_promotion_allowed(
         return True
     if not source_is_english(source_lang):
         stripped = str(text or "").strip()
-        if re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]", stripped):
+        from komyst.ocr.rapidocr_profiles import normalize_lang
+
+        if (normalize_lang(source_lang) in {"ja", "ko", "zh", "ru"}
+                or re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]", stripped)):
+            # A non-Latin-script chapter: length is the only signal its labels give.
             return len(stripped) >= 4
         # Non-English Latin languages (Spanish, French): require prose/clause shape so
         # lone 4-letter sound effects ("CLAT", "CRAC!") stay preservable while real

@@ -257,9 +257,10 @@ def _ocr_quantity_reading(text):
     text = re.sub(r"(?<=\d)[Oo]+(?![A-Za-z])", lambda m: "0" * len(m.group(0)), str(text or ""))
     text = re.sub(r"(?<![\d$#])\b1[Ss]\b", "is", text)
     text = re.sub(r"(?<=[A-Z]\s)00(?=\s+[A-Z])", "DO", text)
-    text = re.sub(rf"(?<!\d)(?<!\d[.,])[1046](?![\d.,])(?=[A-Za-z]{{2}})(?!{_ORDINAL_SUFFIX})", " ", text, flags=re.I)
-    text = re.sub(r"(?<=[A-Za-z])[1046]+(?=[A-Za-z])", " ", text)
-    text = re.sub(r"(?<=[A-Za-z]{2})[1046]+(?![\dA-Za-z])", " ", text)
+    text = re.sub(rf"(?<!\d)(?<!\d[.,])[1046](?![\d.,])(?=[^\W\d_]{{2}})(?!{_ORDINAL_SUFFIX})", " ", text, flags=re.I)
+    text = re.sub(rf"(?<!\d)(?<!\d[.,])0+[1046]+(?=[^\W\d_]{{2}})(?!{_ORDINAL_SUFFIX})", " ", text, flags=re.I)
+    text = re.sub(r"(?<=[^\W\d_])[1046]+(?=[^\W\d_])", " ", text)
+    text = re.sub(r"(?<=[^\W\d_]{2})[1046]+(?![\dA-Za-z\u0400-\u04FF])", " ", text)
     text = re.sub(r"(?<=[A-Za-z])0{2,}(?![\dA-Za-z])", " ", text)
     numbers = sorted((word for word in _SOURCE_CARDINALS if len(word) >= 3), key=len, reverse=True)
     glued = re.compile(r"^(%s)(?=[a-z]{2})|(?<=[a-z]{2})(%s)$" % ("|".join(numbers), "|".join(numbers)), re.I)
@@ -381,7 +382,7 @@ def _one_is_pronoun(tokens, index):
     """
     previous = tokens[index - 1] if index > 0 else ""
     following = tokens[index + 1] if index + 1 < len(tokens) else ""
-    if previous in _ONE_PRONOUN_AFTER or following in _ONE_PRONOUN_BEFORE:
+    if previous in _ONE_PRONOUN_AFTER or following in _ONE_PRONOUN_BEFORE or following == "bit":
         return True
     return previous == "only" and index > 1 and tokens[index - 2] == "the"
 
@@ -968,7 +969,7 @@ _THIRD_PERSON_NOUN_WITH_FIRST_PERSON_STEP = re.compile(
 # The personal infinitive takes a subject after these heads, so "é melhor você
 # ficar", "para você ver", "antes de eles irem" are standard Portuguese.
 _PERSONAL_INFINITIVE_HEAD = re.compile(
-    r"\b(?:para|pra|de|sem|ate|apos|e melhor|e bom|e hora de|melhor)\s+$"
+    r"\b(?:para|pra|de|sem|ate|apos|e melhor|e bom|e hora de|melhor|deixa|deixe|deixem|deixar|faz|faca)\s+$"
 )
 
 

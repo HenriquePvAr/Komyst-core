@@ -3245,12 +3245,15 @@ def api_resume(
 ) -> dict[str, Any]:
     job_id = str(payload.get("job_id") or payload.get("id") or "")
     principal = _owned_ui_job(request, job_id, mutate=True)
-    return _api_call(
+    result = _api_call(
         BRIDGE.resume,
         job_id,
         principal=principal,
         license_access_token=_license_bearer_token(request),
     )
+    if isinstance(result, dict) and result.get("ok"):
+        result["worker"] = BRIDGE.ensure_worker()
+    return result
 
 
 @app.post("/api/ui/resume/dismiss")

@@ -169,6 +169,7 @@ class OCREngine:
     # source page remains one logical page; only the detector's input is tiled.
     TALL_IMAGE_TILE_MAX_PIXELS = 6_000_000
     TALL_IMAGE_TILE_MAX_HEIGHT = 4096
+    RAPIDOCR_TALL_TILE_MAX_HEIGHT = 1536
     TALL_IMAGE_TILE_OVERLAP = 256
     _paddle_instances = {}
     _rapidocr_instances = {}
@@ -641,6 +642,28 @@ class OCREngine:
         return [line for line in lines if line.text]
 
     def _detect_with_rapidocr(self, img_bgr, upscale=False):
+        if not upscale and img_bgr is not None and getattr(img_bgr, "ndim", 0) >= 2:
+            h, w = img_bgr.shape[:2]
+            sub_h = max(1, int(getattr(self, "RAPIDOCR_TALL_TILE_MAX_HEIGHT", 1536) or 1536))
+            if h > sub_h and h > max(1, w) * 2:
+                overlap = min(256, max(0, sub_h // 4))
+                step = max(1, sub_h - overlap)
+                all_sub_lines = []
+                start = 0
+                while start < h:
+                    end = min(h, start + sub_h)
+                    slice_lines = self._detect_with_rapidocr_slice(
+                        img_bgr[start:end, :], upscale=False
+                    )
+                    all_sub_lines.extend(_offset_ocr_lines(slice_lines or [], start))
+                    if end == h:
+                        break
+                    start += step
+                merged, _ = _deduplicate_tiled_ocr_lines(all_sub_lines)
+                return sorted(merged, key=lambda line: (line.box[1], line.box[0]))
+        return self._detect_with_rapidocr_slice(img_bgr, upscale=upscale)
+
+    def _detect_with_rapidocr_slice(self, img_bgr, upscale=False):
         rapidocr = self._get_rapidocr()
         # A small balloon crop carries far fewer pixels per glyph than the page
         # it came from, so re-reading it at the recogniser's preferred scale is a
@@ -810,8 +833,10 @@ class OCREngine:
 
     def _annotate_lines(self, lines, page, engine):
         metadata = dict(self.last_run_metadata)
+        lang_choice = str(getattr(self, "lang_choice", "") or "").strip().lower()
         if getattr(self, "lang_choice", None):
             metadata.setdefault("ocr_lang", str(self.lang_choice))
+        normalize_ru = lang_choice in _CYRILLIC_LANG_CHOICES
         for line in lines:
             line.engine = engine
             line.page = page
@@ -822,6 +847,15 @@ class OCREngine:
             line.metadata = existing
             if not line.original_text:
                 line.original_text = line.raw_text or line.text
+            if normalize_ru and line.text:
+                normalized_text = _normalize_russian_ocr_homoglyphs(line.text, assume_cyrillic=True)
+                if normalized_text != line.text:
+                    line.text = normalized_text
+                    line.repaired_text = normalized_text
+                    if not line.repair_reason:
+                        line.repair_reason = "russian_homoglyph_normalization"
+                    elif "russian_homoglyph_normalization" not in line.repair_reason:
+                        line.repair_reason = f"{line.repair_reason};russian_homoglyph_normalization"
             if not line.repaired_text:
                 line.repaired_text = line.text
         return lines
@@ -878,32 +912,72 @@ class OCREngine:
 
 
 _LINE_BREAK_HYPHEN = re.compile(r"\b([A-Za-z]{2,})-\s+([A-Za-z]{2,})\b")
+_CYRILLIC_CHAR_RE = re.compile(r"[А-ЯЁа-яё]")
+_CYRILLIC_LINE_BREAK_HYPHEN = re.compile(
+    r"(?<!\w)([А-ЯЁа-яёA-Za-z]{2,})-\s+([А-ЯЁа-яё]{2,})(?!\w)"
+)
+_CYRILLIC_HYPHEN_PARTICLES = frozenset({"то", "либо", "нибудь", "ка", "таки"})
 
 
 def _join_line_break_hyphens(text):
-    """Rejoin a word the lettering broke across lines ("EMBAR- RASSING").
+    """Rejoin a word the lettering broke across lines ("EMBAR- RASSING", "ОТПРА- ВИТЬ").
 
-    Joined only when the result is a real word: "COINCI- DENCE" -> COINCIDENCE,
+    For Latin, joined only when the result is a real word: "COINCI- DENCE" -> COINCIDENCE,
     while "UME- KUN" and "TERUI- SENPAI" (a name and its honorific) stay apart.
-    Unjoined, the halves reached the provider as two words and the chapter ledger
-    learned "EMBAR" as a term.
+    For Cyrillic, line-wrap hyphens always introduce whitespace after "-" when lines are
+    joined, whereas real compound hyphens ("УДЖУ-ХЁН", "ШОУ-БИЗ") have no space; wrapped
+    hyphenated particles/honorifics ("ЧЕГО- ТО", "ИЗ- ЗА", "УДЖУ- ХЁН") keep their hyphen.
     """
     if "-" not in text:
         return text
     from komyst.review.region_taxonomy import is_english_word, word_zipf
 
-    def join(match):
+    def join_latin(match):
         head, tail = match.group(1), match.group(2)
-        # A word the lettering broke keeps one case on both sides ("EMBAR- RASSING");
-        # "Sh- Ela" is a stutter before a different word, not one word.
-        if not ((head.isupper() and tail.isupper()) or (head.islower() and tail.islower())):
+        # A word the lettering broke keeps one case on both sides ("EMBAR- RASSING")
+        # or title-case into lowercase ("Embar- rassing"); "Sh- Ela" is a stutter.
+        case_ok = (
+            (head.isupper() and tail.isupper())
+            or (head.islower() and tail.islower())
+            or (head.istitle() and tail.islower())
+        )
+        if not case_ok:
             return match.group(0)
         joined = head + tail
         if is_english_word(joined) or word_zipf(joined) >= 3.0:
             return joined
         return match.group(0)
 
-    return _LINE_BREAK_HYPHEN.sub(join, text)
+    def join_cyrillic(match):
+        head, tail = match.group(1), match.group(2)
+        if not _CYRILLIC_CHAR_RE.search(head):
+            return match.group(0)
+        # A Title-case tail ("Ага") starts a new capitalized word, not a wrapped continuation.
+        if tail[0].isupper() and any(ch.islower() for ch in tail[1:]):
+            return match.group(0)
+        if tail.islower():
+            if not (head.islower() or head.istitle()):
+                return match.group(0)
+        elif tail.isupper():
+            if not any(ch.isupper() for ch in head):
+                return match.group(0)
+        else:
+            return match.group(0)
+        head_lower = head.casefold()
+        tail_lower = tail.casefold()
+        if (
+            tail_lower in _CYRILLIC_HYPHEN_PARTICLES
+            # A capitalised name keeps the hyphen before a short suffix ("Уджу- хён").
+            or (head[:1].isupper() and not head.isupper() and len(tail) <= 4)
+            or (head_lower == "из" and tail_lower in {"за", "под"})
+        ):
+            return f"{head}-{tail}"
+        return head + tail
+
+    text = _LINE_BREAK_HYPHEN.sub(join_latin, text)
+    if _CYRILLIC_CHAR_RE.search(text):
+        text = _CYRILLIC_LINE_BREAK_HYPHEN.sub(join_cyrillic, text)
+    return text
 
 
 # A censor run is its own token of one symbol repeated three or more times; short or glued
@@ -927,6 +1001,88 @@ def _normalize_censor_glyphs(text):
         return text
     starred = _CENSOR_LOOKALIKES.sub(lambda match: "*" * len(match.group(0)), text)
     return _LETTER_BEFORE_CENSOR.sub(r"\1", starred)
+
+
+_CYRILLIC_LANG_CHOICES = frozenset({"ru", "rus", "russian", "russo", "cyrillic"})
+_CYRILLIC_RANGE_RE = re.compile(r"[Ѐ-ӿ]")
+# Glyphs drawn identically in Latin/Greek/digits and Cyrillic (alphabet facts, not vocabulary).
+_CYRILLIC_LOOKALIKE_UPPER = {
+    "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М", "O": "О",
+    "P": "Р", "T": "Т", "X": "Х", "Y": "У", "Ë": "Ё",
+}
+_CYRILLIC_LOOKALIKE_LOWER = {
+    "a": "а", "c": "с", "e": "е", "k": "к", "o": "о", "p": "р", "x": "х", "y": "у", "ë": "ё",
+}
+_CYRILLIC_DIGIT_LOOKALIKES = {"6": "б", "3": "з", "0": "о"}
+_GREEK_AS_CYRILLIC = {"Δ": "Д", "Υ": "У", "Λ": "Л"}
+_LATIN_FROM_CYRILLIC_LOOKALIKE = {
+    cyr: lat for lat, cyr in {**_CYRILLIC_LOOKALIKE_UPPER, **_CYRILLIC_LOOKALIKE_LOWER}.items()
+    if lat.isascii()
+}
+_HOMOGLYPH_PART_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _fix_mixed_script_part(part: str, line_is_cyrillic: bool = False) -> str:
+    """One word drawn in two alphabets takes the alphabet its unambiguous letters use.
+
+    A letter shared by both alphabets (``A``/``А``) proves nothing; a letter only one
+    alphabet has (``Ж``, ``W``) decides. A word with unambiguous letters of both
+    alphabets, or with none, is left as read.
+    """
+    letters = [ch for ch in part if ch.isalpha()]
+    if len(letters) + sum(ch in _CYRILLIC_DIGIT_LOOKALIKES for ch in part) < 2 or not letters:
+        return part
+    shared = set(_CYRILLIC_LOOKALIKE_UPPER) | set(_CYRILLIC_LOOKALIKE_LOWER) | set(_LATIN_FROM_CYRILLIC_LOOKALIKE)
+    cyrillic_only = any((_CYRILLIC_RANGE_RE.match(ch) or ch in "ΔΥΛ") and ch not in shared for ch in letters)
+    latin_only = any(ch.isascii() and ch not in shared for ch in letters)
+    if latin_only and cyrillic_only:
+        return part
+    if part[-1].isdigit() and not cyrillic_only:
+        return part  # a code: "MP3", "А3", "Т-34"
+    if not latin_only and not cyrillic_only and not line_is_cyrillic:
+        return part
+    if latin_only:
+        return "".join(_LATIN_FROM_CYRILLIC_LOOKALIKE.get(ch, ch) for ch in part)
+    # Digits read for letters only inside a word that proves itself Cyrillic ("6ЫТЬ"),
+    # never in a code such as "А3".
+    digits_are_letters = (cyrillic_only or line_is_cyrillic) and not any(
+        ch.isdigit() and ch not in _CYRILLIC_DIGIT_LOOKALIKES for ch in part)
+    out = []
+    for index, ch in enumerate(part):
+        if ch in _GREEK_AS_CYRILLIC:
+            out.append(_GREEK_AS_CYRILLIC[ch])
+        elif ch in _CYRILLIC_LOOKALIKE_UPPER:
+            out.append(_CYRILLIC_LOOKALIKE_UPPER[ch])
+        elif ch in _CYRILLIC_LOOKALIKE_LOWER:
+            out.append(_CYRILLIC_LOOKALIKE_LOWER[ch])
+        elif digits_are_letters and ch in _CYRILLIC_DIGIT_LOOKALIKES:
+            neighbours = part[max(0, index - 1):index] + part[index + 1:index + 2]
+            upper = bool(neighbours) and all(c.isupper() for c in neighbours if c.isalpha())
+            glyph = _CYRILLIC_DIGIT_LOOKALIKES[ch]
+            out.append(glyph.upper() if upper and any(c.isalpha() for c in neighbours) else glyph)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _normalize_russian_ocr_homoglyphs(text: str, assume_cyrillic: bool = False) -> str:
+    """Repair words an OCR read in two alphabets ("Bсё" -> "Всё", "Nеw" -> "New").
+
+    Word by word, from the letters only one alphabet has: no vocabulary, no word list.
+    A word drawn only in shared glyphs ("BAY") is Cyrillic when its line has no letter
+    only Latin has and either holds Cyrillic letters or the chapter is Russian
+    (``assume_cyrillic``); otherwise it keeps the recognizer's reading.
+    """
+    source = str(text or "")
+    if not source:
+        return source
+    shared = set(_CYRILLIC_LOOKALIKE_UPPER) | set(_CYRILLIC_LOOKALIKE_LOWER)
+    line_letters = [ch for ch in source if ch.isalpha()]
+    latin_only_in_line = any(ch.isascii() and ch not in shared for ch in line_letters)
+    cyrillic_in_line = any(_CYRILLIC_RANGE_RE.match(ch) or ch in _GREEK_AS_CYRILLIC for ch in line_letters)
+    line_is_cyrillic = not latin_only_in_line and (cyrillic_in_line or assume_cyrillic)
+    return _HOMOGLYPH_PART_RE.sub(
+        lambda m: _fix_mixed_script_part(m.group(0), line_is_cyrillic), source)
 
 
 def clean_ocr_text(text):
@@ -1938,7 +2094,7 @@ def _uncovered_story_text_regions(img_bgr, lines):
     boxes = _detect_story_text_region_boxes(img_bgr)
     return [
         box for box in boxes
-        if not any(_boxes_overlap_ratio(line.box, box) >= 0.18 for line in lines or [])
+        if not any(_line_box_overlap_ratio(line, box) >= 0.18 for line in lines or [])
     ]
 
 
@@ -1990,15 +2146,21 @@ def _offset_ocr_line_for_page_retry(line, offset_x, offset_y, region_id):
 
 
 def _line_inside_box(line, box):
-    return _boxes_overlap_ratio(line.box, box) >= 0.18
+    return _line_box_overlap_ratio(line, box) >= 0.18
 
 
 def _duplicates_any_line(candidate, lines):
-    return any(
-        _normalize_ocr_line_text(candidate.text) == _normalize_ocr_line_text(line.text)
-        and _boxes_overlap_ratio(candidate.box, line.box) >= 0.2
-        for line in lines or []
-    )
+    cand_norm = _normalize_ocr_line_text(candidate.text)
+    cand_raw = str(candidate.text or "").strip()
+    for line in lines or []:
+        if cand_norm:
+            if _normalize_ocr_line_text(line.text) != cand_norm:
+                continue
+        elif str(line.text or "").strip() != cand_raw:
+            continue
+        if _lines_overlap_ratio(candidate, line) >= 0.2:
+            return True
+    return False
 
 
 def _dedupe_ocr_lines(lines):
@@ -2010,7 +2172,106 @@ def _dedupe_ocr_lines(lines):
 
 
 def _normalize_ocr_line_text(text):
-    return re.sub(r"[^A-Z0-9]+", "", str(text or "").upper())
+    return "".join(
+        char for char in unicodedata.normalize("NFKC", str(text or "")).casefold()
+        if char.isalnum()
+    )
+
+
+def _valid_line_polygon(line):
+    poly = getattr(line, "polygon", None)
+    if poly is None:
+        return None
+    try:
+        arr = np.asarray(poly, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == 2:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] != 2:
+        return None
+    if not np.all(np.isfinite(arr)):
+        return None
+    if abs(float(cv2.contourArea(arr))) <= 0.0:
+        return None
+    return arr
+
+
+def _build_line_mask(line, x, y, width, height, *, poly=None):
+    if poly is None:
+        poly = _valid_line_polygon(line)
+    if poly is not None:
+        mask = np.zeros((height, width), dtype=np.uint8)
+        shifted = np.round(poly - np.array([x, y], dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(mask, [shifted], 255)
+        if np.count_nonzero(mask) > 0:
+            return mask
+    return np.full((height, width), 255, dtype=np.uint8)
+
+
+def _polygon_or_box_overlap_ratio(left_poly, left_box, right_poly, right_box):
+    lx, ly, lw, lh = (int(value) for value in left_box)
+    rx, ry, rw, rh = (int(value) for value in right_box)
+    if lw <= 0 or lh <= 0 or rw <= 0 or rh <= 0:
+        return 0.0
+    ix1 = max(lx, rx)
+    iy1 = max(ly, ry)
+    ix2 = min(lx + lw, rx + rw)
+    iy2 = min(ly + lh, ry + rh)
+    iw = ix2 - ix1
+    ih = iy2 - iy1
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    if left_poly is None and right_poly is None:
+        return float(iw * ih) / float(max(1, min(lw * lh, rw * rh)))
+
+    left_area = lw * lh
+    left_slice = None
+    if left_poly is not None:
+        left_mask = np.zeros((lh, lw), dtype=np.uint8)
+        shifted_left = np.round(left_poly - np.array([lx, ly], dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(left_mask, [shifted_left], 255)
+        counted = int(np.count_nonzero(left_mask))
+        if counted > 0:
+            left_area = counted
+            left_slice = left_mask[iy1 - ly : iy2 - ly, ix1 - lx : ix2 - lx]
+
+    right_area = rw * rh
+    right_slice = None
+    if right_poly is not None:
+        right_mask = np.zeros((rh, rw), dtype=np.uint8)
+        shifted_right = np.round(right_poly - np.array([rx, ry], dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(right_mask, [shifted_right], 255)
+        counted = int(np.count_nonzero(right_mask))
+        if counted > 0:
+            right_area = counted
+            right_slice = right_mask[iy1 - ry : iy2 - ry, ix1 - rx : ix2 - rx]
+
+    if left_slice is None and right_slice is None:
+        inter_area = iw * ih
+    elif left_slice is not None and right_slice is not None:
+        inter_area = int(np.count_nonzero((left_slice > 0) & (right_slice > 0)))
+    elif left_slice is not None:
+        inter_area = int(np.count_nonzero(left_slice > 0))
+    else:
+        inter_area = int(np.count_nonzero(right_slice > 0))
+
+    if inter_area <= 0:
+        return 0.0
+    return float(inter_area) / float(max(1, min(left_area, right_area)))
+
+
+def _lines_overlap_ratio(left, right):
+    return _polygon_or_box_overlap_ratio(
+        _valid_line_polygon(left),
+        left.box,
+        _valid_line_polygon(right),
+        right.box,
+    )
+
+
+def _line_box_overlap_ratio(line, box):
+    return _polygon_or_box_overlap_ratio(_valid_line_polygon(line), line.box, None, box)
 
 
 def _boxes_overlap_ratio(left, right):
@@ -2163,66 +2424,87 @@ def _offset_ocr_lines(lines, y_offset):
     return shifted
 
 
+def _line_script_quality_key(line):
+    text = str(getattr(line, "text", "") or "")
+    native_script = len(re.findall(r"[\u0400-\u04ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text))
+    return (native_script, float(getattr(line, "confidence", 0.0) or 0.0), len(text))
+
+
 def _deduplicate_tiled_ocr_lines(lines):
     """Conservatively merge duplicate readings emitted in tile overlap bands.
 
     Both lexical identity and substantial geometric overlap are required. Nearby
     distinct balloons/lines are therefore retained even when their centers are close.
     """
-    import unicodedata
-
     kept = []
     duplicates = 0
     for line in sorted(lines, key=lambda item: (item.box[1], item.box[0])):
-        normalized = "".join(
-            char for char in unicodedata.normalize("NFKC", line.text).casefold()
-            if char.isalnum()
-        )
+        normalized = _normalize_ocr_line_text(line.text)
         duplicate_index = None
         if normalized:
-            x, y, width, height = line.box
+            lx, ly, lw, lh = (int(v) for v in line.box)
+            l_cy = ly + lh / 2.0
             for index, existing in enumerate(kept):
-                existing_text = "".join(
-                    char for char in unicodedata.normalize("NFKC", existing.text).casefold()
-                    if char.isalnum()
-                )
-                if existing_text != normalized:
-                    continue
-                ex, ey, ew, eh = existing.box
-                intersection = max(0, min(x + width, ex + ew) - max(x, ex)) * max(
-                    0, min(y + height, ey + eh) - max(y, ey)
-                )
-                area = max(1, width * height)
-                existing_area = max(1, ew * eh)
-                if intersection / min(area, existing_area) >= 0.5:
-                    duplicate_index = index
-                    break
+                existing_norm = _normalize_ocr_line_text(existing.text)
+                if existing_norm == normalized:
+                    if _lines_overlap_ratio(line, existing) >= 0.5:
+                        duplicate_index = index
+                        break
+                elif existing_norm:
+                    ex, ey, ew, eh = (int(v) for v in existing.box)
+                    e_cy = ey + eh / 2.0
+                    h_ov = min(lx + lw, ex + ew) - max(lx, ex)
+                    if (
+                        abs(l_cy - e_cy) <= 0.35 * max(1, min(lh, eh))
+                        and h_ov >= 0.70 * max(1, min(lw, ew))
+                        and abs(len(normalized) - len(existing_norm)) <= max(2, int(0.25 * max(len(normalized), 1)))
+                        and _lines_overlap_ratio(line, existing) >= 0.72
+                    ):
+                        duplicate_index = index
+                        break
         if duplicate_index is None:
             kept.append(line)
         else:
             duplicates += 1
-            if float(line.confidence or 0) > float(kept[duplicate_index].confidence or 0):
+            if _line_script_quality_key(line) > _line_script_quality_key(kept[duplicate_index]):
                 kept[duplicate_index] = line
     # A tile edge cuts a vertical column (or a line) into a short partial read that the
-    # neighbouring tile read whole: a reading whose box other, longer readings already
+    # neighbouring tile read whole: a reading whose polygon other, longer readings already
     # cover (>= 80 %) is that fragment ("しま" of "しましょう", "癒身" across two columns).
+    # Using actual polygon masks prevents stacked tilted lines with overlapping bounding
+    # boxes from falsely erasing each other.
     fragments = set()
     for index, line in enumerate(kept):
         x, y, width, height = (int(v) for v in line.box)
         if width <= 0 or height <= 0:
             continue
-        covered = np.zeros((height, width), dtype=bool)
+        line_text_len = len(str(line.text or ""))
+        overlapping = []
         for other_index, other in enumerate(kept):
             if other_index == index or other_index in fragments:
                 continue
-            if len(str(other.text or "")) <= len(str(line.text or "")):
+            if len(str(other.text or "")) <= line_text_len:
                 continue
             ox, oy, ow, oh = (int(v) for v in other.box)
             x1, y1 = max(x, ox) - x, max(y, oy) - y
             x2, y2 = min(x + width, ox + ow) - x, min(y + height, oy + oh) - y
             if x2 > x1 and y2 > y1:
-                covered[y1:y2, x1:x2] = True
-        if covered.mean() >= 0.8:
+                overlapping.append((other, x1, y1, x2, y2))
+        if not overlapping:
+            continue
+        line_mask = _build_line_mask(line, x, y, width, height)
+        line_area = int(np.count_nonzero(line_mask > 0))
+        if line_area <= 0:
+            continue
+        covered_mask = np.zeros((height, width), dtype=np.uint8)
+        for other, x1, y1, x2, y2 in overlapping:
+            other_poly = _valid_line_polygon(other)
+            if other_poly is not None:
+                shifted = np.round(other_poly - np.array([x, y], dtype=np.float32)).astype(np.int32)
+                cv2.fillPoly(covered_mask, [shifted], 255)
+            else:
+                covered_mask[y1:y2, x1:x2] = 255
+        if np.count_nonzero((covered_mask > 0) & (line_mask > 0)) / max(1, line_area) >= 0.8:
             fragments.add(index)
     if fragments:
         duplicates += len(fragments)

@@ -6,19 +6,29 @@ Every denial is counted so the timing report can show how often it fired.
 from __future__ import annotations
 
 import threading
+import time
 
 _SKIPPED: dict[str, int] = {"lama_skipped_low_memory": 0, "flux_skipped_low_memory": 0}
 _LOCK = threading.Lock()
+_CACHE_TTL_S = 0.5
+_CACHED_RAM: tuple[float, float | None] | None = None
 
 
 def available_ram_mb() -> float | None:
     """Free physical RAM in MB, or ``None`` when it cannot be measured."""
+    global _CACHED_RAM
+    now = time.monotonic()
+    cached = _CACHED_RAM
+    if cached is not None and (now - cached[0]) < _CACHE_TTL_S:
+        return cached[1]
     try:
         import psutil
 
-        return psutil.virtual_memory().available / (1024 * 1024)
+        value = psutil.virtual_memory().available / (1024 * 1024)
     except Exception:  # noqa: BLE001 - no psutil / no reading: do not block
-        return None
+        value = None
+    _CACHED_RAM = (now, value)
+    return value
 
 
 def allow(feature: str, need_mb: float) -> bool:
@@ -38,6 +48,8 @@ def skipped_counters() -> dict[str, int]:
 
 
 def reset_counters() -> None:
+    global _CACHED_RAM
     with _LOCK:
+        _CACHED_RAM = None
         for key in _SKIPPED:
             _SKIPPED[key] = 0

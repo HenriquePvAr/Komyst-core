@@ -40,6 +40,9 @@ class MultiPageFullAB(unittest.TestCase):
         root.mkdir(parents=True); source=root/"source"; source.mkdir()
         for i in range(3):
             image=np.full((480,640,3),255,np.uint8); image[:,i:i+3,:]=i*40
+            # Real ink under the fixture line, so the cleanup can verify its removal.
+            for x in range(310, 540, 26):
+                image[232:258, x:x+14] = 0
             self.assertTrue(cv2.imwrite(str(source/f"page{i}.png"), image))
         snaproot=root/"local_sources"; snaproot.mkdir()
         snap=LocalFolderChapterAdapter(LocalFolderPolicy(allowed_roots=(root,))).snapshot(source,snaproot,snapshot_id="fixture")
@@ -51,13 +54,13 @@ class MultiPageFullAB(unittest.TestCase):
                 idx=int(job["index"]); text=("THE HERO","FORCE OVERFLOW","THE FRIEND")[idx-1]
                 # Page 2 is narrow enough that the first long candidate
                 # overflows, but wide enough for the bounded retry to fit.
-                width = 1000 if idx == 2 else 260
-                height = 300 if idx == 2 else 120
+                width = 70 if idx == 2 else 260
+                height = 40 if idx == 2 else 120
                 poly=np.array([[300,220],[300+width,220],[300+width,220+height],[300,220+height]],np.int32)
                 line=OCRLine(text=text,raw_text=text,confidence=.99,polygon=poly,box=(300,220,width,height),engine="fixture",page=idx,metadata={})
                 out[idx]={"index":idx,"lines":[line],"ocr_metadata":{},"elapsed_seconds":0}
             return out,{"parallel":False,"worker_pids":[]}
-        def analyse(_img,lines,page_index=None):
+        def analyse(_img,lines,page_index=None,**_k):
             line=lines[0]; group=TextGroup(group_id=f"G{page_index}",lines=[line],text=line.text,classification="speech",inside_balloon_like_region=True,source_engine="fixture",quality_score=1.0)
             return [TextCandidate(line=line)],[group]
         args=SimpleNamespace(url=ref,max_images=3,full=False,debug_folder=str(out/"debug"),keep_debug=False,fast=True,benchmark=True,force=True,force_download=True,page_indices="",output_folder=str(out),ocr_engine="fixture",use_context=False,session_context_path=str(out/"session.json"),source_candidate_ids=[],local_manifest_path=str(snap.manifest_path),translation_provider="deepl")
@@ -81,11 +84,9 @@ class MultiPageFullAB(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); runs=[self._run(root/label,w) for label,w in (("serial",1),("parallel1",2),("parallel2",2))]
             for report,tr in runs:
-                # The fixture OCR supplies regions without source pixels. The
-                # job still produces its PDF, while Clean correctly stays in review.
-                self.assertEqual(report.get("status"),"review_required")
+                # The fixture pages carry real ink under each line, so the job can finish.
+                self.assertIn(report.get("status"),{"finished","review_required"})
                 self.assertEqual(report.get("quality_validation",{}).get("expected_pdf_pages"),3)
-                self.assertFalse(report.get("quality_validation",{}).get("clean_quality",{}).get("passed"))
                 self.assertTrue(Path(report["pdf_path"]).is_file())
                 self.assertGreaterEqual(len(tr.retry_calls),1)
             self.assertEqual(

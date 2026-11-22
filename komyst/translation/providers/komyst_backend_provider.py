@@ -855,7 +855,7 @@ class KomystBackendTranslationProvider:
         # same terminal reservation, and turned that contract error into a
         # chapter-wide storm of regional fallbacks.
         prior_state = str(prior_reservation.get("state") or "").strip().casefold()
-        if prior_state in {"consumed", "released", "cancelled", "expired"}:
+        if prior_state in {"held", "consumed", "released", "cancelled", "expired"}:
             cached = [self.results.get(job_id, item.request_id, item) for item in responses]
             if all(cached):
                 by_id = {
@@ -864,8 +864,13 @@ class KomystBackendTranslationProvider:
                     for item in response.items
                 }
                 if set(by_id) == {item.item_id for item in items}:
-                    return [by_id[item.item_id] for item in items]
-            raise SystemicTranslationFailure("reservation_already_settled")
+                    self.stats["cache_hits"] = int(self.stats.get("cache_hits", 0)) + len(items)
+                    results = [by_id[item.item_id] for item in items]
+                    if self._name_overrides:
+                        results = [self._apply_name_overrides(t) for t in results]
+                    return results
+            if prior_state in {"consumed", "released", "cancelled", "expired"}:
+                raise SystemicTranslationFailure("reservation_already_settled")
 
         try:
             context = self.auth.acquire(job_id)

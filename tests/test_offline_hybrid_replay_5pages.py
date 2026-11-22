@@ -105,7 +105,7 @@ class OfflineFivePageReplayTests(unittest.TestCase):
                                      "elapsed_seconds": 0.0}
                 return results, {"parallel": False, "worker_pids": [], "adaptive_decisions": []}
 
-            def fake_analyse(_original, raw_lines, page_index=None):
+            def fake_analyse(_original, raw_lines, page_index=None, **_kwargs):
                 line = raw_lines[0]
                 group = TextGroup(group_id=f"SPEECH_{int(page_index or 1):03d}", lines=[line], text=line.text,
                                   classification="speech", inside_balloon_like_region=True,

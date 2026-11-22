@@ -56,6 +56,15 @@ def _line(text, box):
     return ob.OCRLine(text=text, confidence=0.95, polygon=np.zeros((4, 2)), box=box, raw_text=text)
 
 
+def test_staggered_vertical_utterances_stay_in_separate_groups():
+    first = [_line("思い出した", (180, 20, 36, 176)), _line("友達がいた", (132, 22, 36, 192))]
+    second = [_line("それから", (84, 158, 36, 160)), _line("一人に", (36, 160, 36, 138))]
+    groups = ob._group_lines(first + second)
+    assert [[line.text for line in group.lines] for group in groups] == [
+        [line.text for line in first], [line.text for line in second]
+    ]
+
+
 def test_vertical_japanese_columns_read_right_to_left_and_join_one_balloon():
     right = _line("覚えて", (200, 100, 40, 130))
     left = _line("ない", (150, 100, 40, 80))  # a short, nearly square column

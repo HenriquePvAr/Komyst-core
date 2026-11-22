@@ -811,5 +811,35 @@ class PhysicalSourceTruthTest(unittest.TestCase):
         self.assertLess(h, 200)
 
 
+class CyrillicHomoglyphCompletenessTest(unittest.TestCase):
+    def test_russian_homoglyph_repair_is_not_treated_as_loss(self):
+        result = completeness.check(
+            [
+                line("ДОЛЖНО БЫТЬ, ИЗ-ЗА", (357, 3262, 204, 45), raw_text="A01KHO 6ЫTb, U3-3A"),
+                line("СЛУХОВ ЕМУ НЕЛЕГКО НО", (342, 3286, 231, 49)),
+            ],
+            downstream_text="ДОЛЖНО БЫТЬ, ИЗ-ЗА СЛУХОВ ЕМУ НЕЛЕГКО НО",
+            downstream_boxes=[(342, 3262, 231, 73)],
+        )
+        self.assertEqual(result["status"], completeness.STATUS_PASS)
+        self.assertEqual(result["unexplained_missing_tokens"], [])
+
+        result2 = completeness.check(
+            [line("Так сразу,", (209, 5916, 131, 35), raw_text="Tak cpa3y,")],
+            downstream_text="Так сразу,",
+            downstream_boxes=[(209, 5916, 131, 35)],
+        )
+        self.assertEqual(result2["status"], completeness.STATUS_PASS)
+
+    def test_genuinely_missing_cyrillic_word_still_fails(self):
+        result = completeness.check(
+            [line("ДОЛЖНО БЫТЬ, ИЗ-ЗА СЛУХОВ", (357, 3262, 204, 45), raw_text="A01KHO 6ЫTb, U3-3A СЛУХОВ")],
+            downstream_text="ДОЛЖНО БЫТЬ, ИЗ-ЗА",
+            downstream_boxes=[(357, 3262, 204, 45)],
+        )
+        self.assertEqual(result["status"], completeness.STATUS_FAIL)
+        self.assertIn("СЛУХОВ", result["unexplained_missing_tokens"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -898,7 +898,10 @@ Webtoons entregam fatias muito altas ou com divisões inadequadas para OCR e PDF
 relatório das fronteiras escolhidas. Ocorre **antes** do OCR quando
 `SMART_WEBTOON_PDF_SPLIT=True` (padrão) e o relatório de download indica
 `requires_smart_split`. Para pasta local (arquivos já são páginas lógicas
-completas) o smart split faz passthrough.
+completas) o smart split faz passthrough. Fontes coletadas por HTTP (MangaDex, Naver, Tapas,
+INKR) não abrem leitor no navegador e relatam `viewer_image_count = 0`; nelas o total baixado
+(`total_downloaded`) habilita o split. Antes disso, tiras de 720×10000 px eram processadas
+inteiras (até 161 s de render por página num capítulo de 11 tiras).
 
 O relatório `smart_split_report.json` preserva a soma das alturas de origem, a contagem de
 páginas lógicas, a altura de cada corte e os motivos (`white_gutter`, corte semântico,
@@ -1065,6 +1068,20 @@ tradutor.
   `_group_is_vertical_cjk`) são lidas da direita para a esquerda, agrupadas por coluna vizinha e
   desenhadas na horizontal numa caixa alargada; o tamanho da fonte usa a largura da coluna e o
   teto `MAX_FONT_SIZE` sobe até esse tamanho.
+- Imagens muito altas (altura > 2× largura e > 1536 px) são lidas pelo RapidOCR em fatias de
+  1536 px com 256 px de sobreposição (`OCREngine.RAPIDOCR_TALL_TILE_MAX_HEIGHT`), deduplicadas por
+  polígono (linhas inclinadas empilhadas não colapsam).
+- Cirílico (`ru`): `_normalize_russian_ocr_homoglyphs` corrige palavras lidas em dois alfabetos
+  pela evidência das letras que só um alfabeto tem (`Nеw` → `New`, `Bсё` → `Всё`, `6ЫТЬ` →
+  `БЫТЬ`); palavras só com glifos comuns viram cirílico quando a linha não tem letra exclusiva do
+  latim e o capítulo é russo; palavra terminada em dígito sem letra cirílica exclusiva é código
+  (`MP3`, `А3`). Sem lista de palavras. Hífen de quebra de linha cirílico: partículas gramaticais
+  (`-то`, `-либо`, `-нибудь`, `-ка`, `-таки`, `из-за`/`из-под`) e nome capitalizado + sufixo
+  curto mantêm o hífen.
+- Cartões inclinados (comentários, telas de celular em ângulo): linhas com ângulo ≥ 5° são
+  agrupadas e desenhadas no ângulo do polígono de origem (`ocr_balloon.py`, testes em
+  `tests/test_tilted_card_render.py`). A limpeza desses cartões ainda pode ser recusada pelo gate
+  espacial (`spatial_gate_candidate_diagnostic_only`) e o grupo fica com o texto original.
 - `_deduplicate_tiled_ocr_lines` descarta leituras ≥ 80 % cobertas por uma leitura mais longa
   (fragmentos cortados entre tiles) e funde fragmentos verticais CJK na mesma coluna que se
   sobrepõem verticalmente na costura entre tiles, concatenando o sufixo não duplicado (ex.: `ABCD`
@@ -1105,7 +1122,9 @@ tradutor.
   - `komyst_backend_provider.py` monta `context` limitado (`<= 2000` caracteres, não tarifado pela
     DeepL) a partir das falas vizinhas do lote e envia no payload de `/functions/v1/translation-execute`;
     `supabase/functions/translation-execute/index.ts` encaminha `context` para `/v2/translate` da
-    DeepL (PUBLICAÇÃO REMOTA PENDENTE — `EXTERNAL_GATE`, retrocompatível com a Edge Function atual).
+    DeepL (deploy remoto concluído em 2026-11-18: função ativa, versão 7, `verify_jwt=true`; o hash
+    remoto `1adfa547c0607aabfb981b4201cb702c25de07050bec073c3aedd411e5a1cc67` foi confirmado). O deploy
+    preservou a proteção XML existente no servidor; chamada paga real à DeepL não foi executada.
   - `HttpBackendClient.reserve` faz até 2 tentativas extras (`0,6 s` e `1,2 s`) apenas em falhas
     transitórias `backend_transport_failed`, aproveitando a idempotência de `(job_id, request_id)`.
   - `_looks_like_noise` e `_is_weak_ocr_line` passam a preservar sílabas/ideogramas curtos em
@@ -1131,7 +1150,7 @@ tradutor.
   - `_legible_source_residual` reutiliza o engine OCR do idioma de origem; `_measured_halo_mask` e `_outline_residue_mask` cobrem brilho externo suave (`<= 14 px`) sobre fundo escuro uniforme; `_border_separates` usa 3 cordas (20 %, 50 %, 80 %) para separar balões duplos estrangulados; CJK vertical agrupa múltiplas colunas transitivamente, limita expansão horizontal no ponto médio de balões vizinhos e remove símbolos dingbat sem glifo na fonte.
   - `_container_text_gap_boxes`, `_lettering_continuation_boxes` e `_recover_adjacent_unread_rows` operam sobre o papel conectado do container e limites reais de tinta dos glifos (até 2 saltos), reduzindo `ocr_selective_fallback` em até 12× e recuperando linhas intermediárias omitidas pelo detector compacto; balões brancos fechados (`light_enclosure_interior`) isolam painéis escuros externos do preenchimento e do LaMa, memoizando tentativas primárias no artefato CLEAN e cacheando métricas FreeType (`@lru_cache`).
 
-**Dívida conhecida:** nomes próprios coreanos/japoneses traduzidos literalmente (enquanto `context` na Edge Function `translation-execute` aguarda deploy remoto — `EXTERNAL_GATE`); texto escuro com contorno branco sobre arte estruturada ainda pode cair em revisão;
+**Dívida conhecida:** nomes próprios coreanos/japoneses ainda podem ser traduzidos literalmente; o parâmetro `context` já está ativo na Edge Function remota (versão 7), mas o efeito de ponta a ponta aguarda validação em uma tradução autorizada; texto escuro com contorno branco sobre arte estruturada ainda pode cair em revisão;
 o catálogo `ocr_models.ensure_model` continua sem chamador de produção.
 
 ## 15. Tradução: abstração de provider

@@ -116,7 +116,7 @@ def _run_pipeline(manifest: Path, snapshot_root: Path, output: Path):
                               "elapsed_seconds": 0}
         return records, {"parallel": False, "worker_pids": []}
 
-    def analyse(_image, lines, page_index=None):
+    def analyse(_image, lines, page_index=None, **_kwargs):
         line = lines[0]
         group = TextGroup(group_id=f"G{page_index}", lines=[line], text=line.text,
                           classification="speech", inside_balloon_like_region=True,

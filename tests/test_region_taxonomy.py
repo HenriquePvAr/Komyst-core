@@ -51,6 +51,11 @@ class PreservedCases(unittest.TestCase):
     def test_url_credit_watermark_preserved_regardless_of_legacy(self):
         self.assertEqual(self._cat("decorative", "www.readmanga.com"), tax.URL_PRESERVE)
         self.assertEqual(self._cat("speech", "https://scans.example.io/x"), tax.URL_PRESERVE)
+        self.assertEqual(self._cat("unknown", "http://yoxx.be/xxxxxxx"), tax.URL_PRESERVE)
+        self.assertEqual(
+            self._cat("narration", "В ссылке была опечатка! Т_Т Вот оригинал! http://yoxx.be/xxxxxxx"),
+            tax.NARRATION_TRANSLATE,
+        )
         self.assertEqual(self._cat("decorative", "Translated by NightScans"), tax.CREDIT_PRESERVE)
         self.assertEqual(self._cat("narration", "Typeset & Redraw: team"), tax.CREDIT_PRESERVE)
 
@@ -106,6 +111,13 @@ class WordSegmentationTests(unittest.TestCase):
         self.assertEqual(tax.segment_words("ITSAHOLE"), ["ITS", "A", "HOLE"])
         self.assertEqual(tax.segment_words("ATIMEAGO"), ["A", "TIME", "AGO"])
         self.assertEqual(tax.segment_words("WEPLANTO"), ["WE", "PLAN", "TO"])
+
+    def test_looks_like_url_recognizes_split_fragments_and_skips_prose(self):
+        self.assertTrue(tax.looks_like_url("http:/"))
+        self.assertTrue(tax.looks_like_url("/yoxx.be/x"))
+        self.assertTrue(tax.looks_like_url("http:/ /yoxx.be/x"))
+        self.assertTrue(tax.looks_like_url("http://yoxx.be/xxxxxxx"))
+        self.assertFalse(tax.looks_like_url("Вот оригинал! http://yoxx.be/x P.S. 3 Нет, пожалуйста"))
 
 
 if __name__ == "__main__":
