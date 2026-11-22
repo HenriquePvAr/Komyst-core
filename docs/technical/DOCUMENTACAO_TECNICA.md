@@ -1085,6 +1085,14 @@ tradutor.
   por esse gate, ele não pode vencer a comparação de preenchimentos e o LaMa é julgado no lugar
   (`_apply_cleanup_mask`). O estilo de exibição `ink_display` (fonte alta com contorno) só vale
   para legendas com geometria de exibição; comentários pequenos mantêm o estilo de diálogo.
+- Desempenho da limpeza: `_component_text_mask` guarda a máscara por grupo (chave = pixels, área
+  permitida e linhas; entrada alterada recalcula) e `_reocr_crop_candidates_cached` reaproveita a
+  leitura OCR de recortes idênticos na verificação de resíduo. Numa página com 7 tentativas por
+  grupo: 179 s → 84 s, saída idêntica pixel a pixel. O tempo do capítulo inteiro não foi remedido.
+- Cor de tinta fina em fundo claro: quando a leitura dá "branco" sem contorno sobre superfície
+  clara, `_thin_ink_core_on_light` usa o miolo do traço (percentil 25 dos pixels ≥ 25 níveis mais
+  escuros que a superfície); cinza sobre fundo claro mantém o tom quando há ≥ 45 níveis de
+  contraste. Tinta branca em fundo claro continua exigindo contorno medido.
 - `_deduplicate_tiled_ocr_lines` descarta leituras ≥ 80 % cobertas por uma leitura mais longa
   (fragmentos cortados entre tiles) e funde fragmentos verticais CJK na mesma coluna que se
   sobrepõem verticalmente na costura entre tiles, concatenando o sufixo não duplicado (ex.: `ABCD`

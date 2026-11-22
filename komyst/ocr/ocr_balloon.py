@@ -15967,6 +15967,30 @@ def _infer_residual_ocr_lang(group) -> str:
     return "en"
 
 
+_REOCR_CROP_CACHE: dict = {}
+
+
+def _reocr_crop_candidates_cached(engines, crop, errors=None):
+    """``_reocr_crop_candidates`` for a crop read before (same pixels, same engines).
+
+    The cleanup attempts of a group and the final acceptance re-read identical crops;
+    the OCR answer for identical pixels is the same, so it is reused (bounded cache)."""
+    import hashlib
+
+    key = (tuple(id(engine) for engine in engines), crop.shape,
+           hashlib.blake2b(np.ascontiguousarray(crop).tobytes(), digest_size=12).hexdigest())
+    hit = _REOCR_CROP_CACHE.get(key)
+    if hit is not None:
+        return hit
+    result = list(_reocr_crop_candidates(engines, crop, errors=errors))
+    if errors:
+        return result  # a failed read is not remembered
+    if len(_REOCR_CROP_CACHE) > 256:
+        _REOCR_CROP_CACHE.clear()
+    _REOCR_CROP_CACHE[key] = result
+    return result
+
+
 def _legible_source_residual(cleaned_bgr, group, *, include_shared_tokens=False):
     """Whether the source words are still legible on the cleaned pixels.
 
@@ -16058,7 +16082,7 @@ def _legible_source_residual(cleaned_bgr, group, *, include_shared_tokens=False)
                     fill_bgr = np.median(own_pixels, axis=0).astype(crop.dtype)
                     ocr_crop = crop.copy()
                     ocr_crop[own_crop_mask == 0] = fill_bgr
-        for _engine, text, _confidence, crop_lines in _reocr_crop_candidates(
+        for _engine, text, _confidence, crop_lines in _reocr_crop_candidates_cached(
                 engines, ocr_crop, errors=errors):
             for item in crop_lines:
                 if float(item.confidence or 0.0) < min_conf:
@@ -18915,6 +18939,41 @@ def _classify_line_foreground(roi_gray, line, median, contrast, poly_mask=None):
 
 
 def _component_text_mask(img_bgr, group, maximum_mask, strategy="primary"):
+    """Cached per group: the cleanup attempts of one group ask for the same mask again
+    (only ``conservative`` differs). The key is the content it reads: the pixels, the
+    allowed area and the group's cleanup lines, so a changed input is recomputed."""
+    import hashlib
+
+    def digest(*parts):
+        h = hashlib.blake2b(digest_size=12)
+        for part in parts:
+            h.update(np.ascontiguousarray(part).tobytes() if isinstance(part, np.ndarray) else repr(part).encode())
+        return h.hexdigest()
+
+    lines = _cleanup_lines_for_group(group)
+    geometry = [(tuple(int(v) for v in line.box),
+                 np.asarray(getattr(line, "polygon", ()), dtype=np.float32).round(1).tobytes())
+                for line in lines]
+    key = digest(img_bgr.shape, img_bgr, maximum_mask, geometry, strategy == "conservative",
+                 str(getattr(group, "background_type", "") or ""))
+    cache = getattr(group, "_component_mask_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            group._component_mask_cache = cache
+        except AttributeError:  # a frozen stand-in group: no cache
+            pass
+    hit = cache.get(key)
+    if hit is not None:
+        return hit[0].copy(), dict(hit[1])
+    mask, metrics = _component_text_mask_uncached(img_bgr, group, maximum_mask, strategy)
+    if len(cache) > 16:
+        cache.clear()
+    cache[key] = (mask.copy(), dict(metrics))
+    return mask, metrics
+
+
+def _component_text_mask_uncached(img_bgr, group, maximum_mask, strategy="primary"):
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     mask = np.zeros(gray.shape, dtype=np.uint8)
     raw_components = np.zeros(gray.shape, dtype=np.uint8)
@@ -25364,6 +25423,36 @@ def select_font_role_with_glyph_style(base_role, text_role, glyph_style):
     return base_role, "semantic_role_kept"
 
 
+def _thin_ink_core_on_light(img_bgr, group, box, lettering):
+    """BGR of the stroke core when light, outline-free "white" ink was read on a light
+    surface (thin grey lettering whose fringe dominated the sample), else ``None``.
+
+    The core is the 25th percentile of the pixels clearly darker (>= 25 levels) than
+    the surface inside the group's lines.
+    """
+    if (str(lettering.get("color_family") or "") not in {"white", "neutral"}
+            or lettering.get("stroke_present")
+            or float(lettering.get("background_brightness") or 0.0) < 180.0
+            or img_bgr is None):
+        return None
+    lines = [ln for ln in (getattr(group, "lines", None) or []) if getattr(ln, "box", None)]
+    boxes = [tuple(int(v) for v in ln.box) for ln in lines] or [tuple(int(v) for v in box)]
+    height, width = img_bgr.shape[:2]
+    pixels = [img_bgr[max(0, y):min(height, y + h), max(0, x):min(width, x + w)].reshape(-1, 3)
+              for x, y, w, h in boxes]
+    pixels = np.concatenate([p for p in pixels if p.size] or [np.zeros((0, 3), np.uint8)])
+    if pixels.shape[0] < 50:
+        return None
+    luma = pixels.astype(np.float32) @ np.array([0.114, 0.587, 0.299], np.float32)
+    surface = float(np.median(luma))
+    ink = pixels[luma <= surface - 25.0]
+    if ink.shape[0] < max(30, 0.01 * pixels.shape[0]):
+        return None
+    ink_luma = luma[luma <= surface - 25.0]
+    core = ink[ink_luma <= np.percentile(ink_luma, 25)]
+    return tuple(int(v) for v in np.median(core, axis=0))
+
+
 def typography_profile_for_region(img_bgr, group, box, *, style=None):
     profile = _typography_profile_for_region(img_bgr, group, box, style=style)
     font_role, font_role_source = _resolve_font_role(
@@ -25405,6 +25494,12 @@ def typography_profile_for_region(img_bgr, group, box, *, style=None):
     profile["source_text_color_confident"] = False
     source_bgr = lettering.get("dominant_bgr")
     source_conf = float(lettering.get("confidence") or 0.0)
+    core = _thin_ink_core_on_light(img_bgr, group, box, lettering)
+    if core is not None:
+        # "White" ink without an outline on a light surface is the anti-aliased fringe
+        # of thin grey lettering: its colour is the stroke core.
+        source_bgr = core
+        lettering = {**lettering, "dominant_bgr": core, "color_family": "neutral"}
     # Stylized presets are fallbacks when the source ink is uncertain. They must
     # not impose a colour or glow contradicted by a reliable source measurement.
     _stylized = str(profile.get("visual_class") or "") in {
@@ -25451,11 +25546,10 @@ def typography_profile_for_region(img_bgr, group, box, *, style=None):
             or (family == "black" and luminance > 105)
         )
         light_bg_neutral_ok = True
-        if not chromatic and bg_brightness >= 180.0:
-            if family == "white" or luminance >= 140.0:
-                light_bg_neutral_ok = bool(lettering.get("stroke_present"))
-            else:
-                light_bg_neutral_ok = (bg_brightness - luminance) >= 75.0
+        if not chromatic and bg_brightness >= 180.0 and family == "white":
+            # White ink on a light surface is only legible with its outline. Grey ink
+            # (a faded comment) keeps its tone when it stands 45 levels off the surface.
+            light_bg_neutral_ok = bool(lettering.get("stroke_present"))
         if consistent and light_bg_neutral_ok and (chromatic or abs(luminance - bg_brightness) >= 45.0):
             profile["fill_color"] = source_rgb
             profile["source_text_color_confident"] = True

@@ -159,3 +159,34 @@ def test_post_render_source_text_check_catches_surviving_cjk_glyphs(monkeypatch)
     summary = ob._post_render_source_text_check(rendered, group, page_index=6, original_bgr=rendered)
     assert summary["passed"] is False
     assert summary["residual_source_tokens"]
+
+
+def test_thin_grey_ink_on_light_surface_reports_its_stroke_core():
+    image = np.full((120, 400, 3), 238, np.uint8)
+    image[50:56, 40:360] = 205   # anti-aliased fringe
+    image[52:54, 40:360] = 170   # stroke core
+    line = _line("abc", (30, 40, 340, 26))
+    group = ob.TextGroup(group_id="G", lines=[line], text="abc")
+    lettering = {"color_family": "white", "stroke_present": False, "background_brightness": 238.0}
+    core = ob._thin_ink_core_on_light(image, group, line.box, lettering)
+    assert core is not None and max(core) <= 180
+    assert ob._thin_ink_core_on_light(image, group, line.box, {**lettering, "stroke_present": True}) is None
+
+
+def test_component_text_mask_is_reused_until_its_inputs_change(monkeypatch):
+    image = np.full((80, 200, 3), 255, np.uint8)
+    image[30:50, 40:160] = 0
+    line = _line("abc", (30, 20, 140, 40))
+    group = ob.TextGroup(group_id="G", lines=[line], text="abc")
+    allowed = np.full(image.shape[:2], 255, np.uint8)
+    calls = []
+    real = ob._component_text_mask_uncached
+    monkeypatch.setattr(ob, "_component_text_mask_uncached",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    first, _ = ob._component_text_mask(image, group, allowed)
+    again, _ = ob._component_text_mask(image, group, allowed)
+    assert len(calls) == 1 and np.array_equal(first, again)
+    changed = image.copy()
+    changed[30:50, 40:60] = 255
+    ob._component_text_mask(changed, group, allowed)
+    assert len(calls) == 2
