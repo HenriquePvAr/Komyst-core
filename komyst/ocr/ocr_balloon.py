@@ -22526,6 +22526,24 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
     content_w = max(12, w - inset_x * 2)
     content_h = max(12, h - inset_y * 2)
 
+    # The source lettering is the measurement of what fits in this balloon: the
+    # artist set it there. Proportional insets took a wide caption down to ~70% of
+    # the width its own source used, which costs font size and adds a line the
+    # original never had. Never inset past the source ink; the draw box still bounds it.
+    if group.lines and not is_tilted and not vertical_source:
+        ink_left = min(int(line.box[0]) for line in group.lines)
+        ink_right = max(int(line.box[0]) + int(line.box[2]) for line in group.lines)
+        left = min(content_x, max(x, ink_left))
+        right = max(content_x + content_w, min(x + w, ink_right))
+        if right - left >= content_w:
+            content_x, content_w = left, max(12, right - left)
+        ink_top = min(int(line.box[1]) for line in group.lines)
+        ink_bottom = max(int(line.box[1]) + int(line.box[3]) for line in group.lines)
+        top = min(content_y, max(y, ink_top))
+        bottom = max(content_y + content_h, min(y + h, ink_bottom))
+        if bottom - top >= content_h:
+            content_y, content_h = top, max(12, bottom - top)
+
     # A vertical column's character size is its width; its height is the whole column.
     source_line_heights = [
         _line_true_height(line, vertical_source=vertical_source)
@@ -22680,7 +22698,14 @@ def _draw_group_translation(img_bgr, group, font_path, strategy="primary", sourc
         elif config.AUTO_LINE_WRAP and not single_reading_row and typography_profile.get("font_class") in {
             "condensed_display", "tall_display",
         }:
-            max_chars = max(8, int(max(12, wrap_width) / max(1, font_size * 0.58)))
+            # A flat 0.58*font_size over-estimates the average glyph of a condensed
+            # face by nearly 2x (measured source lettering sits near 0.31), so the
+            # wrap asked for more, shorter lines than the art has room for and the
+            # fit loop then shrank the font to pay for them. Measure this text with
+            # the font in hand instead of guessing from its nominal size.
+            flat = " ".join(str(text).split())  # textlength refuses a newline
+            average_glyph = draw.textlength(flat, font=font) / max(1, len(flat))
+            max_chars = max(8, int(max(12, wrap_width) / max(1.0, average_glyph)))
             lines = typographic_wrap_lines(
                 text,
                 max_chars=max_chars,
