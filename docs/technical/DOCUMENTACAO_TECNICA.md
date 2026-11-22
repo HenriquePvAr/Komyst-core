@@ -1075,13 +1075,16 @@ tradutor.
   pela evidência das letras que só um alfabeto tem (`Nеw` → `New`, `Bсё` → `Всё`, `6ЫТЬ` →
   `БЫТЬ`); palavras só com glifos comuns viram cirílico quando a linha não tem letra exclusiva do
   latim e o capítulo é russo; palavra terminada em dígito sem letra cirílica exclusiva é código
-  (`MP3`, `А3`). Sem lista de palavras. Hífen de quebra de linha cirílico: partículas gramaticais
+  (`MP3`, `А3`); `b` lido no lugar de `ь` e `№` no lugar de `N` são corrigidos; handles (`**bX`, `@user`) e máscaras X/O (`XX:XX`) ficam como lidos. Sem lista de palavras. Hífen de quebra de linha cirílico: partículas gramaticais
   (`-то`, `-либо`, `-нибудь`, `-ка`, `-таки`, `из-за`/`из-под`) e nome capitalizado + sufixo
   curto mantêm o hífen.
 - Cartões inclinados (comentários, telas de celular em ângulo): linhas com ângulo ≥ 5° são
   agrupadas e desenhadas no ângulo do polígono de origem (`ocr_balloon.py`, testes em
   `tests/test_tilted_card_render.py`). A limpeza desses cartões ainda pode ser recusada pelo gate
-  espacial (`spatial_gate_candidate_diagnostic_only`) e o grupo fica com o texto original.
+  espacial (`spatial_gate_candidate_diagnostic_only`); quando o preenchimento clássico foi recusado
+  por esse gate, ele não pode vencer a comparação de preenchimentos e o LaMa é julgado no lugar
+  (`_apply_cleanup_mask`). O estilo de exibição `ink_display` (fonte alta com contorno) só vale
+  para legendas com geometria de exibição; comentários pequenos mantêm o estilo de diálogo.
 - `_deduplicate_tiled_ocr_lines` descarta leituras ≥ 80 % cobertas por uma leitura mais longa
   (fragmentos cortados entre tiles) e funde fragmentos verticais CJK na mesma coluna que se
   sobrepõem verticalmente na costura entre tiles, concatenando o sufixo não duplicado (ex.: `ABCD`
