@@ -1,6 +1,6 @@
 # Komyst — Guia do Usuário
 
-> **Base verificada:** `8980181` · **Revisado em:** 2026-11-22 · Idioma original reverificado sobre `dev` (`885a237`) em 2026-11-03; glossário de nomes verificado sobre `22f595d` (feat/GLOSSARY-01), integrado em `main`
+> **Base verificada:** `360e4ea` · **Revisado em:** 2026-11-22 · Idioma original reverificado sobre `dev` (`885a237`) em 2026-11-03; glossário de nomes verificado sobre `22f595d` (feat/GLOSSARY-01), integrado em `main`
 > Cor do lettering reverificada sobre `dev` (`579d842`) em job REF-A de 65 páginas em 2026-11-17; resíduos do título original continuam em revisão.
 > **Para quem é:** Scans, tradutores, editores e testadores da Beta. Nenhum conhecimento
 > técnico é necessário.
@@ -739,10 +739,9 @@ A tela tem estas partes:
 - **Privacidade e dados** (só aparece com você conectado) — links para a **Política de
   Privacidade** e os **Termos de Uso**, o botão **Baixar meus dados** (salva o arquivo
   `komyst-meus-dados.json`) e o botão **Excluir minha conta** (pede que você digite seu e-mail e
-  só então libera **Excluir definitivamente**; não pode ser desfeito). **PARCIAL:** os dois
-  botões dependem de uma atualização do servidor que ainda não foi publicada; até lá eles
-  mostram *Não foi possível gerar seus dados agora…* ou *Não foi possível excluir a conta
-  agora…* e nada é alterado;
+  só então libera **Excluir definitivamente**; não pode ser desfeito: apaga também suas obras,
+  capítulos e comentários na comunidade). Se o servidor não responder, aparece *Não foi possível
+  gerar seus dados agora…* ou *Não foi possível excluir a conta agora…*;
 
 - **Anúncios** — **Anúncios passivos**: com eles ligados, você pode usar YK diários; YK
   permanentes continuam disponíveis com os anúncios desligados;

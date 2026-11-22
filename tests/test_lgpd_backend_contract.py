@@ -72,8 +72,8 @@ def test_functions_contain_no_hardcoded_keys():
             assert re.search(pattern, text) is None, f"{path.name} matches {pattern}"
 
 
-def test_migration_is_marked_not_applied():
-    assert "NOT APPLIED" in _read(MIGRATION)
+def test_signup_consent_trigger_never_blocks_account_creation():
+    assert "exception when others then" in _read(MIGRATION)
 
 
 def test_migration_sorts_after_every_existing_migration():
@@ -121,7 +121,7 @@ def test_legal_drafts_carry_review_note_and_version():
     for path in (PRIVACY_MD, TERMS_MD):
         text = _read(path)
         assert "RASCUNHO — precisa de revisão jurídica antes de publicar" in text, path.name
-        assert "Versão 1.0 — <DATA_DE_PUBLICACAO>" in text, path.name
+        assert "Versão 1.0 — 22 de novembro de 2026" in text, path.name
 
 
 def test_legal_pages_exist_and_are_self_contained():

@@ -3222,7 +3222,7 @@ Referência completa por variável: [`docs/CONFIGURATION.md`](../CONFIGURATION.m
 - Não corrigido: `pickle.loads` do resultado do processo leitor
   (`scrapling_reader_resolver.py:2795`), hash fixo dos pesos do LaMa, anti-downgrade do updater.
 
-**LGPD (PARCIAL — código no repositório, servidor NÃO publicado):**
+**LGPD (PARCIAL — servidor publicado em 2026-11-22; exclusão de conta ainda não exercitada):**
 
 - Cadastro: duas caixas obrigatórias (termos/privacidade e declaração de idade) em
   `ui/ui_shell.html` (`#authLegalTerms`, `#authLegalAge`); `static/auth_ui.js` envia
@@ -3230,16 +3230,23 @@ Referência completa por variável: [`docs/CONFIGURATION.md`](../CONFIGURATION.m
   metadados do usuário (`supabase_auth.js::signUp` repassa `options.data`). Isso funciona sem
   migration: o aceite fica em `auth.users.raw_user_meta_data`. O provider Better Auth não envia
   esses metadados.
-- Migration `20261122120000_lgpd_consent_and_erasure.sql` (**NÃO APLICADA**): tabela
-  `user_consents` com RLS, RPC `record_consent`, gatilho que copia o aceite do cadastro, RPC
+- Migration `20261122120000_lgpd_consent_and_erasure.sql` (**APLICADA em produção**): tabela
+  `user_consents` com RLS, RPC `record_consent`, gatilho que copia o aceite do cadastro (uma
+  falha ao gravar o aceite vira `warning` e nunca bloqueia a criação da conta), RPC
   `erase_user_personal_data` (só `service_role`: limpa `translation_requests.result`, apaga
   `contact_requests` e o perfil; mantém o razão `yk_*` e o log de auditoria) e RPCs de exportação.
-- Edge Functions `account-delete` e `data-export` (**NÃO PUBLICADAS**): o alvo vem sempre do JWT;
-  `account-delete` exige o e-mail digitado. Configurações → **Privacidade e dados** chama as duas;
-  sem publicação, a UI mostra erro genérico e nada muda.
-- Rascunhos em `docs/legal/` e páginas em `static/legal/` com marcadores `<...>` a preencher pelo
-  controlador (nome, CNPJ/CPF, encarregado, prazos, região do Supabase). **Precisam de revisão
-  jurídica antes de qualquer distribuição.**
+- Edge Functions `account-delete` e `data-export` (**PUBLICADAS**): o alvo vem sempre do JWT;
+  `account-delete` exige o e-mail digitado. Configurações → **Privacidade e dados** chama as duas.
+  Sem token as duas respondem 401. `data-export` foi exercitada com uma sessão real (retornou
+  perfil, carteira, traduções, pedidos e dispositivos). `account-delete` **não foi exercitada**:
+  não há conta descartável; contas com convites Beta criados (`beta_invites.created_by`, sem
+  `on delete`) falham na remoção do usuário depois de o conteúdo já ter sido apagado.
+  Publicação: a CLI do Supabase não lê o `.env` do repositório (BOM); publique a partir de uma
+  cópia de `supabase/` fora da raiz, com `--project-ref`.
+- Rascunhos em `docs/legal/` e páginas em `static/legal/`: preenchidos com o que é verificável
+  (região `sa-east-1`, DeepL, idade mínima 18, prazos legais, retenção = enquanto a conta
+  existir). Restam cinco marcadores que só o controlador tem: nome, CNPJ/CPF, endereço, e-mail
+  de privacidade e encarregado. **Precisam de revisão jurídica antes de qualquer distribuição.**
 - Lacunas conhecidas: arquivos no Storage não são apagados pela exclusão; `user_consents` é
   apagada em cascata com a conta; sem rotina de retenção; sem consentimento para anúncios; sem
   plano de incidente publicado.

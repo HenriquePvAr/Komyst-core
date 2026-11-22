@@ -1,4 +1,4 @@
--- NOT APPLIED — requires owner approval before `supabase db push`.
+-- Applied to production on 2026-11-22 with owner approval.
 --
 -- LGPD backend: consent records, personal-data erasure and self-service export helpers.
 -- Idempotent: create table/policy/trigger guards, create or replace function.
@@ -106,6 +106,11 @@ begin
         insert into public.user_consents (user_id, document, version, source)
         values (new.id, 'privacy', v_privacy, 'signup');
     end if;
+    return new;
+exception when others then
+    -- A consent-row failure must never block account creation; the acceptance also
+    -- lives in raw_user_meta_data, so it can be backfilled.
+    raise warning 'record_signup_consents failed: %', sqlerrm;
     return new;
 end;
 $$;

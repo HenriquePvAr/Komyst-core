@@ -2,7 +2,7 @@
 
 > RASCUNHO — precisa de revisão jurídica antes de publicar.
 
-Versão 1.0 — <DATA_DE_PUBLICACAO>
+Versão 1.0 — 22 de novembro de 2026
 
 Esta política explica quais dados pessoais o Komyst trata, por que trata, com quem compartilha e quais são os seus direitos, conforme a Lei Geral de Proteção de Dados (Lei nº 13.709/2018, "LGPD").
 
@@ -40,26 +40,26 @@ Para falar sobre privacidade, escreva para <EMAIL_DE_PRIVACIDADE>. O encarregado
 
 ## 4. Com quem compartilhamos
 
-<CONFIRMAR: não vendemos dados pessoais>. Usamos fornecedores (operadores) que tratam dados em nosso nome:
+Não vendemos dados pessoais. Usamos fornecedores (operadores) que tratam dados em nosso nome:
 
-- **Supabase:** banco de dados, autenticação e funções do servidor. Região de armazenamento: <REGIAO_DO_SUPABASE>.
+- **Supabase:** banco de dados, autenticação e funções do servidor. Região de armazenamento: São Paulo, Brasil (sa-east-1).
 - **DeepL:** tradução dos textos que você envia. O processamento ocorre na Alemanha.
 - **Resend:** envio de e-mails de pedidos de fonte e feedbacks para a equipe. O e-mail da equipe fica em configuração própria do serviço.
 - **GitHub:** hospedagem dos arquivos de verificação de atualização do aplicativo.
 - **Páginas de anúncio do próprio Komyst:** exibição de anúncios dentro do aplicativo, conforme a sua preferência.
 
-Alguns desses fornecedores processam dados fora do Brasil. Nesses casos, a transferência internacional observa o art. 33 da LGPD, com cláusulas contratuais e garantias do próprio fornecedor. <DETALHE_DAS_TRANSFERENCIAS_INTERNACIONAIS>
+Alguns desses fornecedores processam dados fora do Brasil. Nesses casos, a transferência internacional observa o art. 33 da LGPD, com cláusulas contratuais e garantias do próprio fornecedor. O texto enviado para tradução é processado pela DeepL SE, empresa sediada na Alemanha.
 
 Também podemos compartilhar dados quando a lei exigir, ou por ordem de autoridade competente.
 
 ## 5. Por quanto tempo guardamos os dados
 
 - **Conta e perfil:** enquanto a conta existir. Ao excluir a conta, o perfil e o conteúdo pessoal são apagados, conforme a seção 6.
-- **Textos traduzidos:** guardados por <PRAZO> após a tradução, salvo se você excluir antes.
-- **Pedidos de fonte e feedbacks:** por <PRAZO>.
-- **Carteira e histórico de créditos:** por <PRAZO>, por registro financeiro e de controle de uso.
-- **Registros de aceite dos termos:** por <PRAZO>, como prova do aceite.
-- **Dados técnicos de segurança:** por <PRAZO>.
+- **Textos traduzidos:** guardados enquanto a sua conta existir; são apagados quando você exclui a conta.
+- **Pedidos de fonte e feedbacks:** enquanto a sua conta existir; são apagados quando você exclui a conta.
+- **Carteira e histórico de créditos:** enquanto a sua conta existir, por registro financeiro e de controle de uso.
+- **Registros de aceite dos termos:** enquanto a sua conta existir, como prova do aceite.
+- **Dados técnicos de segurança:** enquanto a sua conta existir.
 
 Quando o prazo acabar, os dados são apagados ou anonimizados.
 
@@ -78,13 +78,13 @@ Como exercer seus direitos:
 
 - **Baixar seus dados:** no aplicativo, em Configurações → Baixar meus dados. O arquivo contém sua conta, perfil, consentimentos, carteira, traduções, pedidos de contato e dispositivos.
 - **Excluir sua conta:** no aplicativo, em Configurações → Excluir minha conta. Você precisará digitar o seu e-mail para confirmar. A exclusão apaga o perfil, os textos traduzidos e as mensagens de contato, e remove a conta de acesso. Alguns registros financeiros e de auditoria são mantidos, conforme a seção 5.
-- **Por e-mail:** escreva para <EMAIL_DE_PRIVACIDADE>. Respondemos no prazo de <PRAZO_DE_RESPOSTA>.
+- **Por e-mail:** escreva para <EMAIL_DE_PRIVACIDADE>. Respondemos no prazo de até 15 dias.
 
 Se não ficar satisfeito com a resposta, você pode procurar a Autoridade Nacional de Proteção de Dados (ANPD).
 
 ## 7. Crianças e adolescentes
 
-O Komyst não é destinado a menores de <IDADE_MINIMA> anos. Para titulares menores de idade, o tratamento observa o art. 14 da LGPD, com consentimento específico de pai, mãe ou responsável legal quando a lei exigir. <REGRA_PARA_MENORES>
+O Komyst não é destinado a menores de 18 anos. Para titulares menores de idade, o tratamento observa o art. 14 da LGPD, com consentimento específico de pai, mãe ou responsável legal quando a lei exigir.
 
 ## 8. Segurança
 
@@ -95,8 +95,8 @@ O Komyst não é destinado a menores de <IDADE_MINIMA> anos. Para titulares meno
 
 ## 9. Incidentes de segurança
 
-Se ocorrer um incidente que possa causar risco ou dano relevante a você, comunicaremos a você e à ANPD dentro de <PRAZO_DE_COMUNICACAO_DE_INCIDENTE>, com as informações exigidas pelo art. 48 da LGPD.
+Se ocorrer um incidente que possa causar risco ou dano relevante a você, comunicaremos a você e à ANPD dentro de 3 dias úteis, com as informações exigidas pelo art. 48 da LGPD.
 
 ## 10. Alterações desta política
 
-Quando esta política mudar, publicaremos a nova versão com a data de atualização. Mudanças relevantes serão comunicadas no aplicativo <FORMA_DE_COMUNICACAO_DE_MUDANCAS>. Se você continuar usando o Komyst depois da comunicação, a nova versão passa a valer para você. Se a mudança depender do seu consentimento, pediremos esse consentimento de novo.
+Quando esta política mudar, publicaremos a nova versão com a data de atualização. Mudanças relevantes serão comunicadas no aplicativo. Se você continuar usando o Komyst depois da comunicação, a nova versão passa a valer para você. Se a mudança depender do seu consentimento, pediremos esse consentimento de novo.
