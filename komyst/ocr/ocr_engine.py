@@ -1012,6 +1012,7 @@ _CYRILLIC_LOOKALIKE_UPPER = {
 }
 _CYRILLIC_LOOKALIKE_LOWER = {
     "a": "а", "c": "с", "e": "е", "k": "к", "o": "о", "p": "р", "x": "х", "y": "у", "ë": "ё",
+    "b": "ь",  # the soft sign is drawn as a Latin "b"
 }
 _CYRILLIC_DIGIT_LOOKALIKES = {"6": "б", "3": "з", "0": "о"}
 _GREEK_AS_CYRILLIC = {"Δ": "Д", "Υ": "У", "Λ": "Л"}
@@ -1019,7 +1020,7 @@ _LATIN_FROM_CYRILLIC_LOOKALIKE = {
     cyr: lat for lat, cyr in {**_CYRILLIC_LOOKALIKE_UPPER, **_CYRILLIC_LOOKALIKE_LOWER}.items()
     if lat.isascii()
 }
-_HOMOGLYPH_PART_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_HOMOGLYPH_PART_RE = re.compile(r"№?[^\W_]+", re.UNICODE)
 
 
 def _fix_mixed_script_part(part: str, line_is_cyrillic: bool = False) -> str:
@@ -1029,6 +1030,10 @@ def _fix_mixed_script_part(part: str, line_is_cyrillic: bool = False) -> str:
     alphabet has (``Ж``, ``W``) decides. A word with unambiguous letters of both
     alphabets, or with none, is left as read.
     """
+    if part.startswith("№") and len(part) > 1:
+        # "№ew": the numero sign read for an "N" that starts a Latin word.
+        rest = _fix_mixed_script_part(part[1:], line_is_cyrillic)
+        return ("N" + rest) if any(ch.isascii() and ch.isalpha() for ch in rest) else part
     letters = [ch for ch in part if ch.isalpha()]
     if len(letters) + sum(ch in _CYRILLIC_DIGIT_LOOKALIKES for ch in part) < 2 or not letters:
         return part
@@ -1081,8 +1086,15 @@ def _normalize_russian_ocr_homoglyphs(text: str, assume_cyrillic: bool = False) 
     latin_only_in_line = any(ch.isascii() and ch not in shared for ch in line_letters)
     cyrillic_in_line = any(_CYRILLIC_RANGE_RE.match(ch) or ch in _GREEK_AS_CYRILLIC for ch in line_letters)
     line_is_cyrillic = not latin_only_in_line and (cyrillic_in_line or assume_cyrillic)
-    return _HOMOGLYPH_PART_RE.sub(
-        lambda m: _fix_mixed_script_part(m.group(0), line_is_cyrillic), source)
+    def fix(match):
+        part = match.group(0)
+        if match.start() and source[match.start() - 1] in "*@_/":
+            return part  # a handle or path ("**bX", "@user") keeps its spelling
+        if set(part) <= {"X", "O"} and (len(part) >= 4 or set(part) == {"X"}):
+            return part  # a redaction mask ("XXXXOXXX", "XX:XX"); "ОХ" stays a word
+        return _fix_mixed_script_part(part, line_is_cyrillic)
+
+    return _HOMOGLYPH_PART_RE.sub(fix, source)
 
 
 def clean_ocr_text(text):

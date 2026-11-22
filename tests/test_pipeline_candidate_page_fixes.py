@@ -392,7 +392,11 @@ def test_compared_fills_keep_the_one_consistent_with_the_ring(monkeypatch):
         ob._apply_cleanup_mask(image.copy(), image, group, mask, strategy="primary")
         assert fake.calls == 1
         assert set(group.fill_choice) >= {"chosen", "classic", "learned", "terms"}
-        if expected:  # a flat (11, 22, 33) block in random texture loses
+        if expected:  # a flat (11, 22, 33) block in random texture loses...
+            if group.fill_choice.get("classic_spatial_gate_rejected"):
+                # ...unless the spatial gate already refused the classic fill: a refused
+                # candidate cannot win, the learned one goes to the gates instead.
+                expected = "learned"
             assert group.fill_choice["chosen"] == expected
             assert group.fill_alternatives
 

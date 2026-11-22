@@ -20174,6 +20174,10 @@ def _apply_cleanup_mask(current_bgr, original_bgr, group, cleanup_mask, strategy
         # a fitted surface only when clearly (>10 %) more consistent than both.
         if "learned" in scores and "classic" in scores:
             chosen = "classic" if scores["classic"] < 0.8 * scores["learned"] else "learned"
+            if chosen == "classic" and getattr(group, "spatial_harmonic_gate_rejected", False):
+                # The spatial gate already refused the classic fill on this backdrop: a
+                # refused candidate cannot win; the learned reconstruction is judged instead.
+                chosen = "learned"
         else:
             chosen = "classic" if "classic" in scores else "learned"
         if "surface" in scores and scores["surface"] <= 0.9 * min(v for k, v in scores.items() if k != "surface"):
@@ -25753,6 +25757,9 @@ def _typography_profile_for_region(img_bgr, group, box, *, style=None):
             return base
         if (
             open_caption
+            # Display lettering (tall face, outline) is for display-sized captions; a small
+            # narration line on a plain light surface keeps the ordinary dialogue style.
+            and display_geometry
             and color_family in {"black", "white"}
             and not lettering.get("measured_neutral_glow")
             and float(lettering.get("glyph_occupancy") or 0.0) >= 0.08
