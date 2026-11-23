@@ -27,10 +27,10 @@ PRODUCT_VERSION = "0.9.0"
 # beta tester validated, and a build carrying its number without being it would leave
 # the name meaning two different binaries. A lower number also keeps this build from
 # ever presenting itself as newer than the published one.
-BUILD_VERSION = "0.0.1"
+BUILD_VERSION = "0.0.2"
 
 # What the user reads in the app; updater comparisons use BUILD_VERSION, not this.
-DISPLAY_VERSION = "Komyst 0.0.1"
+DISPLAY_VERSION = "Komyst 0.0.2"
 
 #: Identifier of the product itself; kept next to the version because both name the artifact.
 PRODUCT_NAME = "komyst"

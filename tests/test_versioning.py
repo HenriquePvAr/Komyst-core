@@ -5,8 +5,8 @@ import komyst.runtime.version as app_version
 
 def test_canonical_versions_are_current():
     assert app_version.PRODUCT_VERSION == "0.9.0"
-    assert app_version.BUILD_VERSION == "0.0.1"
-    assert app_version.DISPLAY_VERSION == "Komyst 0.0.1"
+    assert app_version.BUILD_VERSION == "0.0.2"
+    assert app_version.DISPLAY_VERSION == "Komyst 0.0.2"
 
 
 def test_installer_uses_release_define_not_stale_beta20():
