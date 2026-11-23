@@ -74,11 +74,27 @@ def ocr_runtime_fingerprint():
         "rapidocr_page_fallback": bool(config.RAPIDOCR_PAGE_FALLBACK),
         "ocr_text_repair": bool(config.OCR_TEXT_REPAIR),
         "ocr_text_repair_mode": config.OCR_TEXT_REPAIR_MODE,
-        "ocr_engine_sha256": file_sha256(
-            Path(__file__).resolve().parents[1] / "ocr" / "ocr_engine.py"
-        ),
+        "ocr_engine_sha256": _ocr_engine_fingerprint(),
         "packages": packages,
     }
+
+
+def _ocr_engine_fingerprint():
+    """Hash of the OCR source, or the build identity when there is no source.
+
+    A frozen bundle keeps its modules inside the archive, so the ``.py`` this used
+    to hash does not exist on disk: every packaged run raised FileNotFoundError
+    here, right after the download stage and before the first page was read. Frozen
+    code cannot change without a new build, so the build version carries exactly
+    the invalidation meaning the file hash carries in a checkout.
+    """
+    source = Path(__file__).resolve().parents[1] / "ocr" / "ocr_engine.py"
+    try:
+        return file_sha256(source)
+    except OSError:
+        from komyst.runtime.version import BUILD_VERSION
+
+        return f"build:{BUILD_VERSION}"
 
 
 def _ocr_cache_status(lines, metadata):
