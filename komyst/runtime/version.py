@@ -23,10 +23,14 @@ PRODUCT_VERSION = "0.9.0"
 
 # Build identity is intentionally separate from the semver payload used by update
 # comparisons; diagnostics and installers must identify the exact beta artifact.
-BUILD_VERSION = "0.9.1-beta.18"
+# Deliberately below the published ``0.9.1-beta.18``: that tag is the one artifact a
+# beta tester validated, and a build carrying its number without being it would leave
+# the name meaning two different binaries. A lower number also keeps this build from
+# ever presenting itself as newer than the published one.
+BUILD_VERSION = "0.0.1"
 
-# Human-facing version matches the public beta artifact; updater comparisons use BUILD_VERSION.
-DISPLAY_VERSION = "Komyst 0.9.1 Beta 18"
+# What the user reads in the app; updater comparisons use BUILD_VERSION, not this.
+DISPLAY_VERSION = "Komyst 0.0.1"
 
 #: Identifier of the product itself; kept next to the version because both name the artifact.
 PRODUCT_NAME = "komyst"
