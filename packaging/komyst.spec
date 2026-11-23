@@ -93,7 +93,10 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[str(ROOT / "packaging" / ("runtime_profile_validation.py" if VALIDATION_BUILD else "runtime_profile_production.py"))],
     excludes=[
-        "paddle", "paddleocr", "paddlex", "torch", "transformers",
+        # ``accelerate`` only ever accelerates torch/transformers, both excluded
+        # just below, so it can never be imported in the bundle either. Leaving it
+        # out of this list made a build-environment check call its absence fatal.
+        "paddle", "paddleocr", "paddlex", "torch", "transformers", "accelerate",
         "test", "pytest", "pytest_cov", "coverage",
         "performance_validation_harness" if not VALIDATION_BUILD else "__never_exclude__",
     ],

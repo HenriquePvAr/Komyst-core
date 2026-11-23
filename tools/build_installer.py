@@ -3,9 +3,18 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
 
-from komyst.runtime.version import BUILD_VERSION
+# Running this file by path ("python tools/build_installer.py", the obvious way and
+# the one the docs show) puts tools/ on sys.path instead of the repository root, so
+# the import below failed before argparse ever ran. Only "python -m tools.build_installer"
+# worked, which is not a difference a build command should depend on.
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from komyst.runtime.version import BUILD_VERSION  # noqa: E402 - needs the path above
 
 
 def main() -> int:
