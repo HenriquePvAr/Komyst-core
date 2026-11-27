@@ -748,7 +748,10 @@ class SessionContextStore:
             # The model was told the region held no names and every word had to be
             # translated, and it handed the text straight back. That is the model
             # reporting there is nothing to translate, which is what a name is.
-            names.append(source)
+            # Lettering punctuation is not part of a single name. Match the
+            # confirmed name against the same word surfaces used on the target.
+            single_name = re.fullmatch(r"[^\w]*([^\W\d_]+)[^\w]*", source)
+            names.append(single_name.group(1) if single_name else source)
 
         target_surfaces = _word_surfaces(target)
         folded_targets = {_fold(word): word for word in target_surfaces}

@@ -628,6 +628,26 @@ class TerminologyAuthorityPolicyTests(unittest.TestCase):
                 "",
             )
 
+    def test_confirmed_name_only_with_lettering_punctuation_reaches_fidelity(self):
+        from komyst.translation.semantic_fidelity import ledger_entities_for
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = _store(folder)
+            store.prepare([])
+            store.record_translations([
+                _group("PAEHYEOK…", "PAEHYEOK…"),
+                _group("ZARQUON!", "OUTRONOME!", final_reason="proper_name_only"),
+            ])
+            self.assertEqual(ledger_entities_for("PAEHYEOK ARRIVED", store), ())
+            self.assertEqual(ledger_entities_for("ZARQUON ARRIVED", store), ())
+            store.record_translations([
+                _group("PAEHYEOK…", "PAEHYEOK…", final_reason="proper_name_only"),
+            ])
+            self.assertEqual(ledger_entities_for("PAEHYEOK ARRIVED", store), ("PAEHYEOK",))
+            self.assertTrue(store.drift_reason("PAEHYEOK ARRIVED", "OUTRONOME CHEGOU").startswith(
+                "terminology_conflict"
+            ))
+
     def test_domain_term_remains_strict_when_authoritative(self):
         with tempfile.TemporaryDirectory() as folder:
             store = _store(folder)
