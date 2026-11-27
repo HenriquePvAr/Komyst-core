@@ -355,6 +355,59 @@ class SelectiveRecoveryTests(unittest.TestCase):
 
 
 class QualityGateTests(unittest.TestCase):
+    def test_ambiguous_apostrophe_forms_survive_normalization_and_stay_in_review(self):
+        for token in ("FORGOTABOUT'S", "FORGOT'ABOUT", "BEATSOMEONE'S", "THEYTURN'INTO"):
+            with self.subTest(token=token):
+                self.assertEqual(ocr_balloon.split_glued_source_words(token), token)
+                group = _scored_group(f"DO YOU REMEMBER {token} THAT DAY?")
+                self.assertIn("ambiguous_word_boundaries", group.quality_reasons)
+                with patch.object(config, "RAPIDOCR_REGION_RECOVERY", False):
+                    enforce_rapidocr_quality_gate([group])
+                self.assertTrue(group.manual_review_required)
+                self.assertEqual(group.quality_evidence["source_recovery_reason"], "ambiguous_word_boundaries")
+        self.assertEqual(ocr_balloon.split_glued_source_words("ONELEAD'S"), "ONE LEAD'S")
+
+    def test_ambiguity_is_routed_and_held_for_review_if_unresolved(self):
+        examples = ("YOU JUST SAYSHE CAN DO IT?", "THEYTURNINTO LOST SOULS.",
+                    "I COULD BEATSOMEONE.", "I FORGOTABOUT THAT.", "I EXPECTED FARMOREFROM YOU.")
+        with patch.object(config, "OCR_ENGINE", "rapidocr"), patch.object(config, "RAPIDOCR_REGION_RECOVERY", True):
+            for text in examples:
+                with self.subTest(text=text):
+                    group = _scored_group(text)
+                    self.assertIn("ambiguous_word_boundaries", group.quality_reasons)
+                    self.assertEqual(rapidocr_region_decision(group), "retry")
+                    enforce_rapidocr_quality_gate([group])
+                    self.assertTrue(group.manual_review_required)
+                    self.assertEqual(group.quality_evidence["source_recovery_reason"], "ambiguous_word_boundaries")
+            corrected = _scored_group("I EXPECTED FAR MORE FROM YOU.")
+            self.assertNotIn("ambiguous_word_boundaries", corrected.quality_reasons)
+            self.assertEqual(rapidocr_region_decision(corrected), "accept")
+
+    def test_oversized_variant_rejected_by_caller_preserves_recovery_state(self):
+        group = _scored_group("STAY.", (160, 130, 110, 34))
+        group.quality_reasons = ["compact_word_segmentation_candidate"]
+        group.canonical_source_text = "STAY."
+        group.source_recovery = {"reason": "existing_observation", "trusted": False}
+        group.source_repairs = ("previous repair",)
+        line = group.lines[0]
+        line.metadata = {"ocr_line_id": "original"}
+        image = _balloon_page(group.box)
+        x, y, w, h = ocr_balloon._fallback_crop_box(group, image.shape)
+
+        def reread(_engine, variant, **_kwargs):
+            scale = variant.shape[1] // w
+            box = tuple(value * scale for value in (160 - x, 130 - y, 110, 34))
+            return [_line("STAY. PLEASE WAIT HERE.", box)]
+
+        with patch.object(ocr_balloon, "_rapidocr_detect_source_variant", side_effect=reread):
+            _, records = _run_recovery(image, [line], [group], _StubRapidOCR([("WAIT.", 0.95)]))
+        self.assertEqual(records[0]["selection"], "rejected")
+        self.assertEqual(records[0]["variant_vote"]["reason"], "vote_reads_beyond_region")
+        self.assertEqual(group.canonical_source_text, "STAY.")
+        self.assertEqual(group.source_recovery, {"reason": "existing_observation", "trusted": False})
+        self.assertEqual(group.source_repairs, ("previous repair",))
+        self.assertEqual(line.metadata, {"ocr_line_id": "original"})
+
     def test_unrecovered_region_is_blocked_from_translation(self):
         group = _scored_group("iK3H DON'T SAY THINGS LIKE THAT!")
         self.assertTrue(_should_translate_group(group))

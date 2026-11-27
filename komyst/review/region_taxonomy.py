@@ -521,6 +521,21 @@ def segment_words(token: str) -> list[str] | None:
     return split
 
 
+def ambiguous_word_boundaries(pieces: list[str]) -> bool:
+    """Whether adjacent pieces have another well-attested spelling boundary."""
+    for left, right in zip(pieces, pieces[1:]):
+        joined = left + right
+        if joined in _lexicon() and _frequencies().get(joined, 0.0) >= COMMON_NON_LEXICON_ZIPF:
+            return True
+        for cut in range(2, len(joined) - 1):
+            if cut == len(left):
+                continue
+            if all(part in _lexicon() and _frequencies().get(part, 0.0) >= COMMON_NON_LEXICON_ZIPF
+                   for part in (joined[:cut], joined[cut:])):
+                return True
+    return False
+
+
 def weak_label_semantic_promotion_allowed(
     legacy_label: str, text: str, *, source_lang: str = "en"
 ) -> bool:

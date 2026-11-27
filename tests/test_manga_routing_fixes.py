@@ -35,7 +35,6 @@ def test_diminutive_and_translated_common_words_are_not_restored_to_english():
     assert pw.restore_corrupted_source_words(
         "ENQUANTO VOCE ESTIVER DISTRATADO", "WHILE YOU ARE DISTRACTED", ["DISTRATADO"]
     ) == "ENQUANTO VOCE ESTIVER DISTRATADO"
-    assert pw.restore_corrupted_source_words("O GEENOM VEIO", "GEHENNA CAME", ["GEENOM"]) == "O GEHENNA VEIO"
 
 
 def test_personal_infinitive_is_grammatical_bare_infinitive_is_not():

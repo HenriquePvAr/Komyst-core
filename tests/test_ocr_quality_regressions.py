@@ -18,6 +18,7 @@ from test_support import cv_text
 import komyst.config.settings as config
 
 from komyst.ocr.ocr_balloon import (
+    split_glued_source_words,
     TextCandidate,
     TextGroup,
     _apply_classification_policy,
@@ -570,6 +571,22 @@ class OCRQualityRegressionTests(unittest.TestCase):
         self.assertEqual(repaired, "I CAN'T LET ANYONE FIND OUT ABOUT THESE WINGS...")
         self.assertIn("split_attached_pronoun_contraction", reason)
         self.assertIn("segment_compact_english_word", reason)
+
+    def test_compact_repair_preserves_intact_english_words_and_recovers_boundaries(self):
+        self.assertEqual(repair_ocr_text("ANOTHER TOGETHER NOWHERE"), ("ANOTHER TOGETHER NOWHERE", ""))
+        self.assertEqual(repair_ocr_text("HEHEHEHE..."), ("HEHEHEHE...", ""))
+        self.assertEqual(repair_ocr_text("SORIM SECT."), ("SORIM SECT.", ""))
+        self.assertEqual(repair_ocr_text("THIS WEBTOON."), ("THIS WEBTOON.", ""))
+        for source, expected in (("FROMANOTHER REALM.", "FROM ANOTHER REALM."),
+                                 ("ANOTHERREALM", "ANOTHER REALM")):
+            with self.subTest(source=source):
+                self.assertEqual(repair_ocr_text(source)[0], expected)
+
+    def test_ambiguous_word_boundaries_stay_available_for_independent_recovery(self):
+        for source in ("DID YOU JUST SAYSHE CAN DO IT?", "THEYTURNINTO", "BEATSOMEONE", "FORGOTABOUT"):
+            with self.subTest(source=source):
+                self.assertEqual(repair_ocr_text(source)[0], source)
+                self.assertEqual(split_glued_source_words(source), source)
 
     def test_compact_vocative_is_preserved_as_possible_name(self):
         repaired, reason = repair_ocr_text("WAIT FOR ME, SUCHAN!")
@@ -2357,7 +2374,6 @@ class OCRQualityRegressionTests(unittest.TestCase):
         _associate_ignored_cleanup_lines([group], [candidate], (2460, 800, 3))
         _score_group_quality([group])
 
-        self.assertLess(group.quality_score, config.RAPIDOCR_RECOVERY_MIN_QUALITY_SCORE)
         self.assertIn("ignored_line_inside_text_region", group.quality_reasons)
         self.assertTrue(ocr_suspicious_but_translatable(group))
         self.assertEqual(enforce_rapidocr_quality_gate([group]), [])

@@ -261,8 +261,8 @@ class P29RecoverableGroupReachesTranslationTests(unittest.TestCase):
         self.assertIn("CHECK", words)
         self.assertIn("ATTRIBUTES", words)
 
-    def test_p29_group_now_routes_to_translation(self):
-        text = "CHECK YOURATTRIBUTES ANDASPECT."
+    def test_recoverable_group_routes_to_translation(self):
+        text = "CHECK YOURATTRIBUTES HAVETHESEPLNKSCOME."
         group = TextGroup(
             group_id="BALAO_1",
             lines=[_boxed_line(text, (80, 80, 400, 90))],
@@ -278,7 +278,7 @@ class P29RecoverableGroupReachesTranslationTests(unittest.TestCase):
     def test_routing_is_not_auto_approval(self):
         # Reaching the translator is not the same as being trusted: the
         # source stays flagged, and this function only ever decides routing.
-        text = "CHECK YOURATTRIBUTES ANDASPECT."
+        text = "CHECK YOURATTRIBUTES HAVETHESEPLNKSCOME."
         group = TextGroup(
             group_id="BALAO_1",
             lines=[_boxed_line(text, (80, 80, 400, 90))],
@@ -308,8 +308,8 @@ class P29RecoverableGroupReachesTranslationTests(unittest.TestCase):
 class ManualReviewNeverSilentlyDisappearsTests(unittest.TestCase):
     """GLOBAL - a flagged group's review signal survives the routing change."""
 
-    def test_p29_group_still_carries_its_quality_reasons(self):
-        text = "CHECK YOURATTRIBUTES ANDASPECT."
+    def test_recoverable_group_still_carries_its_quality_reasons(self):
+        text = "CHECK YOURATTRIBUTES HAVETHESEPLNKSCOME."
         group = TextGroup(
             group_id="BALAO_1",
             lines=[_boxed_line(text, (80, 80, 400, 90))],

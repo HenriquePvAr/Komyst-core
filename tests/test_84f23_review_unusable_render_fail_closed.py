@@ -267,6 +267,112 @@ class PhysicalFailClosedTests(unittest.TestCase):
 
 
 class RapidOCRSourceRecoveryTests(unittest.TestCase):
+    def test_variant_detection_does_not_stamp_a_shared_ocr_line(self):
+        source = _line("STAY HERE.")
+        source.metadata = {"ocr_line_id": "original"}
+        engine = mock.Mock(spec=ob.OCREngine)
+        engine._detect_with_rapidocr.return_value = [source]
+        reread = ob._rapidocr_detect_source_variant(engine, None, page_index=2)[0]
+        self.assertIsNot(reread, source)
+        self.assertEqual(source.page, 65)
+        self.assertEqual(source.metadata, {"ocr_line_id": "original"})
+
+    def test_source_variant_anchors_to_union_of_its_own_fragments(self):
+        source = _line("STAY HERE.", (0, 0, 130, 20))
+        own = [(0, 0, 60, 20), (70, 0, 60, 20)]
+        kept, excluded, reason = ob._owned_source_variant_lines([source], own, [], source.box)
+        self.assertEqual((kept, excluded, reason), ([source], [], ""))
+
+    def test_source_variant_cannot_hide_multiple_foreign_fragments(self):
+        source = _line("OUR LINE WITH THEIR WORDS.", (0, 0, 120, 20))
+        own = [(0, 0, 90, 20)]
+        foreign = [((90 + i * 10, 0, 10, 20), "OTHER") for i in range(3)]
+        kept, _, reason = ob._owned_source_variant_lines([source], own, foreign, source.box)
+        self.assertEqual((kept, reason), ([], "ambiguous_line_ownership"))
+
+    def test_overlapping_foreign_fragments_do_not_count_twice(self):
+        source = _line("OUR LINE.", (0, 0, 120, 20))
+        own = [(0, 0, 108, 20)]
+        foreign = [((108, 0, 12, 20), "OTHER")] * 3
+        kept, _, reason = ob._owned_source_variant_lines([source], own, foreign, source.box)
+        self.assertEqual((kept, reason), ([source], ""))
+
+    def test_spacing_vote_requires_an_observed_spaced_read(self):
+        def attempt(text):
+            return {"text": text, "confidence": 0.95, "normalized_text": ob._source_recovery_normalized(text),
+                    "word_signature": ob._source_recovery_word_signature(text)}
+
+        reads = [attempt("IKNOWTHIS IS SAFE."), attempt("I KNOWTHIS ISSAFE.")]
+        self.assertIsNone(ob._source_variant_spacing_vote(reads, "eng"))
+        reads.append(attempt("I KNOW THIS IS SAFE."))
+        vote = ob._source_variant_spacing_vote(reads, "eng")
+        self.assertEqual(vote["canonical_source"], "I KNOW THIS IS SAFE.")
+        self.assertEqual(vote["reason"], "spacing_corroborated_variant_agreement")
+
+    def test_spacing_vote_can_beat_a_corroborated_read_with_nonwords(self):
+        reads = ["SAY IT WITBOUT HESITATION.", "SAY IT WITBOUT HESITATION.",
+                 "SAYIT WITHOUTHESITATION.", "SAY IT WITHOUT HESITATION."]
+        attempts = [{"text": text, "confidence": 0.95,
+                     "normalized_text": ob._source_recovery_normalized(text),
+                     "word_signature": ob._source_recovery_word_signature(text)} for text in reads]
+        vote = ob._source_recovery_observed_agreement(attempts, "eng")
+        self.assertEqual(vote["canonical_source"], "SAY IT WITHOUT HESITATION.")
+        self.assertEqual(vote["agreement_count"], 2)
+
+    def test_spacing_vote_cannot_split_an_observed_dictionary_word(self):
+        reads = ["THERE IS ANOTHER WAY.", "THERE IS A NOT HER WAY."]
+        attempts = [{"text": text, "confidence": 0.95,
+                     "normalized_text": ob._source_recovery_normalized(text),
+                     "word_signature": ob._source_recovery_word_signature(text)} for text in reads]
+        vote = ob._source_recovery_observed_agreement(attempts, "eng")
+        self.assertFalse(vote["trusted"])
+
+    def test_variant_voting_excludes_neighbor_but_keeps_unclaimed_edge_line(self):
+        image = np.full((320, 430, 3), 255, dtype=np.uint8)
+        own = ob.TextGroup(group_id="OWN", lines=[_line("STAY HERE.", (140, 148, 115, 16))])
+        neighbor = ob.TextGroup(group_id="OTHER", lines=[_line("OTHER VOICE.", (152, 216, 118, 16))])
+        neighbor.cleanup_lines = [_line("RIGHT NOW.", (152, 169, 118, 16))]
+        edge = (145, 125, 105, 16)
+        sx, sy, sw, sh = ob._fallback_crop_box(own, image.shape)
+
+        class StubEngine:
+            def detect_lines(self, variant, **_kwargs):
+                scale = variant.shape[1] // sw
+                return [_line(text, tuple(value * scale for value in (x - sx, y - sy, w, h)))
+                        for text, (x, y, w, h) in [("RIGHT NOW.", neighbor.cleanup_lines[0].box),
+                                                    ("STAY HERE.", own.lines[0].box), ("LISTEN.", edge)]]
+
+        record = ob.recover_source_with_rapidocr_variants(
+            image, own, "eng", engine=StubEngine(), max_variants=3, page_groups=[own, neighbor])
+        self.assertTrue(record["trusted"], record)
+        self.assertEqual(record["canonical_source"], "LISTEN. STAY HERE.")
+        self.assertEqual(neighbor.lines[0].text, "OTHER VOICE.")
+        for attempt in record["attempts"]:
+            self.assertIn(list(edge), attempt["boundaries"])
+            self.assertEqual(attempt["excluded_lines"][0]["owner_group_id"], "OTHER")
+
+    def test_variant_that_merges_two_owners_does_not_mutate_source(self):
+        image = np.full((320, 430, 3), 255, dtype=np.uint8)
+        own_line = _line("STAY.", (130, 150, 70, 16))
+        own_line.metadata = {"line_id": "original"}
+        own = ob.TextGroup(group_id="OWN", lines=[own_line], text="STAY.")
+        own.canonical_source_text = "STAY."
+        neighbor = ob.TextGroup(group_id="OTHER", lines=[_line("STOP.", (205, 150, 70, 16))])
+        sx, sy, sw, sh = ob._fallback_crop_box(own, image.shape)
+
+        class StubEngine:
+            def detect_lines(self, variant, **_kwargs):
+                scale = variant.shape[1] // sw
+                return [_line("STAY. STOP.", tuple(value * scale for value in (130 - sx, 150 - sy, 145, 16)))]
+
+        record = ob.recover_source_with_rapidocr_variants(
+            image, own, "eng", engine=StubEngine(), max_variants=3, page_groups=[own, neighbor])
+        self.assertFalse(record["trusted"])
+        self.assertEqual(record["canonical_source"], "")
+        self.assertEqual(own.canonical_source_text, "STAY.")
+        self.assertEqual(own.text, "STAY.")
+        self.assertEqual(own_line.metadata, {"line_id": "original"})
+
     def test_variant_agreement_accepts_only_independent_source_pixels(self):
         image = np.full((180, 420, 3), 255, dtype=np.uint8)
         group = _group(P65_SOURCE, P65_BAD_TARGET)
@@ -293,6 +399,8 @@ class RapidOCRSourceRecoveryTests(unittest.TestCase):
         self.assertTrue(record["trusted"], record)
         self.assertEqual(record["agreement_count"], 3)
         self.assertFalse(record["target_used_as_source"])
+        self.assertEqual(group.canonical_source_text, "")
+        ob._adopt_variant_vote(group, record)
         self.assertEqual(group.canonical_source_text, record["canonical_source"])
 
     def test_variant_disagreement_stays_ambiguous(self):

@@ -174,19 +174,10 @@ class FusedOcrRunDetectionTests(unittest.TestCase):
             self.assertIn("VOCÊ FAZER", repaired.upper())
 
     def test_p29_check_and_attributes_recognized_as_real_words(self):
-        # Real OCR text for P29:BALAO_1.  "CHECK" and "ATTRIBUTES" are
-        # ordinary words the old 126-word list did not know, which is why a
-        # bogus CHECK->HECK dictionary "repair" was even attempted, and why
-        # the group scored low enough to be skipped rather than sent to
-        # translation.  "CHECK" is now a recognized whole word (no bogus
-        # suggestion), and "YOURATTRIBUTES" alone is still enough to flag
-        # the group - "aspect" is deliberately not in the vocabulary (see
-        # module docstring).
         self.assertEqual(segment_compact_english_word("CHECK"), ("", 0.0))
         self.assertEqual(suggest_english_word("CHECK"), ("", 0.0))
-        group = self._score("CHECK YOURATTRIBUTES ANDASPECT.")
-        self.assertLess(group.quality_score, 1.0)
-        self.assertTrue(group.quality_reasons)
+        self.assertEqual(repair_ocr_text("CHECK YOURATTRIBUTES ANDASPECT.")[0],
+                         "CHECK YOUR ATTRIBUTES AND ASPECT.")
 
 
 class RiskySegmentationStillGatedTests(unittest.TestCase):
@@ -195,13 +186,10 @@ class RiskySegmentationStillGatedTests(unittest.TestCase):
     still catch it, exactly as it did before this change."""
 
     def test_fuzzy_segmentation_without_agreement_is_still_rejected(self):
-        # The segmenter's own filler-word scoring quirk turns "ANDASPECT"
-        # into "AND A SPENT" (a real letter change, not just a space
-        # insertion) both before and after this change - it must still be
-        # rejected without a second engine's agreement.
-        original = "ANDASPECT."
+        # The missing vowel requires a letter change and a second engine.
+        original = "HAVETHESEPLNKSCOME"
         repaired, reason = repair_ocr_text(original)
-        self.assertEqual(repaired, "AND A SPENT.")
+        self.assertEqual(repaired, "HAVE THESE PLANKS COME")
         decision = assess_ocr_repair(original, repaired, reason)
         self.assertFalse(decision["accepted"])
         self.assertEqual(

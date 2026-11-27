@@ -87,24 +87,21 @@ def _diminutive_of_known_word(folded: str, vocabulary) -> bool:
 MIN_RESTORE_SIMILARITY = 0.55
 
 
-def restore_corrupted_source_words(translation: str, source: str, unknown: list[str]) -> str:
-    """Put back the source word a provider turned into a non-word ("GEHENNA" -> "GEENOM").
-
-    A translation word Portuguese does not have, that resembles a source word the translation
-    dropped, is that source word mangled: the source spelling is the only safe repair. Words
-    with no close source counterpart (a real invented word) are left for review, untouched.
-    """
+def restore_corrupted_source_words(
+    translation: str, source: str, unknown: list[str], *, confirmed_names=(),
+) -> str:
+    """Restore only evidenced names that occur as whole tokens in the source."""
     import difflib
+    from komyst.review.region_taxonomy import segment_words, word_zipf
 
+    names = {_fold(name) for name in confirmed_names}
+    if not names:
+        return translation
     present = {_fold(w) for w in _WORD.findall(str(translation or ""))}
-    from komyst.review.region_taxonomy import word_zipf
-
-    # Only a name or coinage can be "mangled back": an ordinary English word the
-    # provider rendered as an unfamiliar Portuguese form (INSECT -> INSETOZINHO,
-    # DISTRACTED -> DISTRATADO) was translated, and restoring it puts English back.
     candidates = [w for w in _WORD.findall(str(source or ""))
                   if len(w) >= MIN_WORD_LENGTH and _fold(w) not in present
-                  and word_zipf(_fold(w)) < 3.0]
+                  and _fold(w) in names and word_zipf(w) < 3.0
+                  and len(segment_words(w) or ()) < 2]
     repaired = str(translation or "")
     for bad in unknown:
         best, best_ratio = "", MIN_RESTORE_SIMILARITY

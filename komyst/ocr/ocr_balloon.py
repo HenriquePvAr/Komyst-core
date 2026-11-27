@@ -1780,6 +1780,8 @@ def split_glued_source_words(
                     return f"{head} {token[len(head):]}"
             pieces = region_taxonomy.segment_words(key)
             if pieces and len(pieces) > 1:
+                if region_taxonomy.ambiguous_word_boundaries(pieces):
+                    return token
                 joined = " ".join(pieces)
                 return joined if token.isupper() else joined.lower()
         head, apostrophe, tail = (re.split(r"(['’])", token, maxsplit=1) + ["", ""])[:3]
@@ -1792,6 +1794,8 @@ def split_glued_source_words(
                     and region_taxonomy.word_zipf(head_key) < 3.0):
                 words = region_taxonomy.segment_words(head_key)
                 if words and len(words) > 1 and all(len(word) >= 2 for word in words):
+                    if region_taxonomy.ambiguous_word_boundaries(words):
+                        return token
                     joined = " ".join(words)
                     joined = joined if head.isupper() else joined.lower()
                     return f"{joined}{apostrophe}{tail}"
@@ -1800,6 +1804,8 @@ def split_glued_source_words(
             # apostrophe. The letters are split like any glued token.
             words = region_taxonomy.segment_words(key)
             if words and len(words) > 1:
+                if region_taxonomy.ambiguous_word_boundaries(words):
+                    return token
                 joined = " ".join(words)
                 return joined if token.upper() == token else joined.lower()
         # A word right after a hyphenated name is its surname ("NA-EUN GWON").
@@ -7947,6 +7953,26 @@ def _assign_region_metadata(groups):
 _NON_LATIN_SCRIPT = re.compile("[\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af\\u0400-\\u04ff\\u0600-\\u06ff]")
 
 
+def _ambiguous_source_boundaries(text, proper_names=()):
+    protected = {word.upper() for name in proper_names for word in name.split()}
+    protected.update(hyphenated_name_tokens(text))
+    tokens = set()
+    for word in re.findall(r"[A-Z]+(?:['’][A-Z]+)*", str(text or "").upper()):
+        head, *tails = re.split(r"['’]", word)
+        if tails and tails[-1] not in _ENGLISH_CONTRACTION_TAILS:
+            tokens.add(head + "".join(tails))
+        else:
+            tokens.add(head)
+    for token in tokens - protected:
+        if len(token) < 4:
+            continue
+        if not region_taxonomy.word_zipf(token) and not region_taxonomy.is_english_word(token):
+            pieces = region_taxonomy.segment_words(token)
+            if pieces and region_taxonomy.ambiguous_word_boundaries(pieces):
+                return True
+    return False
+
+
 def score_group_ocr_quality(group):
     from komyst.ocr import ocr_models
 
@@ -8098,6 +8124,10 @@ def score_group_ocr_quality(group):
 
     all_frequent = bool(token_letters) and all(
         _frequent_word(token) for token in token_letters if len(token) >= 2)
+    if (group.classification in {"speech", "thought", "narration", "unknown"}
+            and _ambiguous_source_boundaries(text, getattr(group, "detected_proper_names", ()) or ())):
+        reasons.append("ambiguous_word_boundaries")
+        score -= 0.28
     repair_candidate, repair_reason = repair_ocr_text(text)
     if repair_reason and not all_frequent:
         if "segment_compact_english_word" in repair_reason:
@@ -8257,6 +8287,7 @@ def group_needs_selective_fallback(group):
             reason in {
                 "dictionary_near_miss",
                 "compact_word_segmentation_candidate",
+                "ambiguous_word_boundaries",
                 "adjacent_repeated_word_near_miss",
                 "generic_ocr_repair_available",
                 "long_token_without_spaces",
@@ -8410,6 +8441,7 @@ RAPIDOCR_CORRUPTION_REASONS = frozenset(
         "long_token_without_spaces",
         "cross_line_lexical_confidence_disagreement",
         "compact_word_segmentation_candidate",
+        "ambiguous_word_boundaries",
     }
 )
 
@@ -8458,6 +8490,7 @@ OCR_RECOVERABLE_SUSPICION_REASONS = frozenset(
         "long_consonant_run",
         "long_token_without_spaces",
         "compact_word_segmentation_candidate",
+        "ambiguous_word_boundaries",
         "cross_line_lexical_confidence_disagreement",
         "dictionary_near_miss",
         "adjacent_repeated_word_near_miss",
@@ -8648,6 +8681,69 @@ def _source_recovery_boundaries(lines):
     ]
 
 
+def _source_variant_page_line(line, crop_box, variant_shape):
+    x, y, width, height = crop_box
+    scale = np.array([width / variant_shape[1], height / variant_shape[0]])
+    offset = np.array([x, y])
+    left, top, w, h = line.box
+    start, end = np.rint(np.array([[left, top], [left + w, top + h]]) * scale + offset).astype(int)
+    box = (*map(int, start), *map(int, np.maximum(1, end - start)))
+    polygon = np.rint(np.asarray(line.polygon) * scale + offset).astype(np.int32)
+    return replace(line, box=box, polygon=polygon)
+
+
+def _box_union_overlap_fraction(box, others):
+    """Fraction of a box covered by a union of axis-aligned OCR boxes."""
+    x, y, width, height = box
+    clipped = []
+    for ox, oy, ow, oh in others:
+        left, top = max(x, ox), max(y, oy)
+        right, bottom = min(x + width, ox + ow), min(y + height, oy + oh)
+        if right > left and bottom > top:
+            clipped.append((left, top, right, bottom))
+    if not clipped:
+        return 0.0
+    edges = sorted({edge for left, _, right, _ in clipped for edge in (left, right)})
+    area = 0
+    for start, end in zip(edges, edges[1:]):
+        spans = sorted((top, bottom) for left, top, right, bottom in clipped if left < end and right > start)
+        covered = 0
+        last = y
+        for top, bottom in spans:
+            covered += max(0, bottom - max(top, last))
+            last = max(last, bottom)
+        area += (end - start) * covered
+    return area / (width * height)
+
+
+def _owned_source_variant_lines(lines, own_boxes, neighbor_lines, continuation_box):
+    """Separate neighbor text before forming or trusting any variant transcript."""
+    kept, excluded = [], []
+    anchored = False
+    by_neighbor = {}
+    for box, owner in neighbor_lines:
+        by_neighbor.setdefault(owner, []).append(box)
+    foreign_boxes = [box for box, _ in neighbor_lines]
+    for line in lines:
+        own = _box_union_overlap_fraction(line.box, own_boxes)
+        foreign = _box_union_overlap_fraction(line.box, foreign_boxes)
+        if foreign >= 0.5 and own < 0.2:
+            share, owner = max((_box_union_overlap_fraction(line.box, boxes), owner)
+                               for owner, boxes in by_neighbor.items())
+            if share >= 0.5:
+                excluded.append({"text": line.text, "box": list(line.box), "owner_group_id": owner})
+                continue
+        if foreign >= 0.2:
+            return [], excluded, "ambiguous_line_ownership"
+        if own < 0.2 and _box_overlap_fraction(line.box, continuation_box) < 0.5:
+            return [], excluded, "unowned_line_outside_region"
+        kept.append(line)
+        anchored |= own >= 0.5
+    if kept and not anchored:
+        return [], excluded, "no_owned_line_anchor"
+    return kept, excluded, ""
+
+
 def _source_recovery_normalized(text):
     cleaned = clean_ocr_text(text)
     if _NON_LATIN_SCRIPT.search(cleaned):
@@ -8665,7 +8761,7 @@ def _source_recovery_word_signature(text):
     return "|".join(source_completeness.fold_tokens(cleaned))
 
 
-def rapidocr_source_recovery_variants(crop):
+def rapidocr_source_recovery_variants(crop, *, prefer_detail=False):
     """Small deterministic local-only image variants for source recovery."""
 
     crop = np.asarray(crop)
@@ -8697,6 +8793,14 @@ def rapidocr_source_recovery_variants(crop):
         "name": "light_sharpen",
         "image": cv2.filter2D(crop, -1, sharpen_kernel),
     })
+    if prefer_detail:
+        # A confidence conflict between lines can survive the same crop read
+        # twice. Keep the variant budget, replacing a binary read with a
+        # second detailed view that keeps the strokes' gray levels.
+        upscaled = variants[2]["image"]
+        variants[4] = {"name": "upscale_3x_light_sharpen", "image": cv2.addWeighted(
+            upscaled, 1.28, cv2.GaussianBlur(upscaled, (0, 0), 0.95), -0.28, 0,
+        )}
     variants.append({
         "name": "inverted_if_needed",
         "image": cv2.bitwise_not(crop),
@@ -8707,14 +8811,11 @@ def rapidocr_source_recovery_variants(crop):
 def _rapidocr_detect_source_variant(engine, image, *, page_index):
     if isinstance(engine, OCREngine):
         lines = engine._detect_with_rapidocr(image, upscale=False)
-        for line in lines:
-            line.engine = "rapidocr"
-            line.page = page_index
-            line.metadata = {
-                **(line.metadata or {}),
-                "ocr_engine": "rapidocr",
-                "ocr_pass": "source_recovery_variant",
-            }
+        return [replace(line, engine="rapidocr", page=page_index, metadata={
+            **(line.metadata or {}),
+            "ocr_engine": "rapidocr",
+            "ocr_pass": "source_recovery_variant",
+        }) for line in lines]
     else:
         lines = engine.detect_lines(image, page=page_index, rapidocr_upscale=False)
     return list(lines or [])
@@ -8877,6 +8978,63 @@ def _source_recovery_agreement(attempts, *, min_confidence=0.55):
     }
 
 
+def _source_variant_spacing_vote(attempts, ocr_lang):
+    """Corroborate a spaced read with reads that differ only by missing spaces."""
+    from komyst.ocr import ocr_models
+
+    if not ocr_models.source_is_english(ocr_lang):
+        return None
+    from itertools import accumulate
+
+    observed = []
+    for attempt in attempts:
+        words = attempt["text"].casefold().split()
+        edges = list(accumulate(map(len, words)))
+        observed.append((attempt, "".join(words), words, edges))
+
+    normalized = []
+    supported = set()
+    for attempt, compact, words, edges in observed:
+        refinements = {}
+        original_edges = set(edges)
+        for candidate, letters, _, candidate_edges in observed:
+            new_edges = set(candidate_edges)
+            if letters != compact or not original_edges < new_edges:
+                continue
+            added = new_edges - original_edges
+            starts = [0, *edges[:-1]]
+            if any(_unknown_source_words(word) == 0 and any(start < edge < end for edge in added)
+                   for word, start, end in zip(words, starts, edges)):
+                continue
+            refinements[candidate["word_signature"]] = candidate
+        if len(refinements) == 1:
+            signature, candidate = next(iter(refinements.items()))
+            attempt = {**attempt, "text": candidate["text"], "word_signature": signature}
+            supported.add((attempt["normalized_text"], signature))
+        normalized.append(attempt)
+    result = _source_recovery_agreement(normalized)
+    if result["trusted"] and (result.get("normalized_source"), result.get("word_signature")) in supported:
+        result["reason"] = "spacing_corroborated_variant_agreement"
+        return result
+    return None
+
+
+def _source_recovery_observed_agreement(attempts, ocr_lang):
+    agreement = _source_recovery_agreement(attempts)
+    if agreement["reason"] in {"no_ocr_text", "low_variant_confidence"}:
+        return agreement
+    unknown = _unknown_source_words(agreement.get("word_signature"))
+    if agreement["trusted"] and not unknown:
+        return agreement
+    spaced = _source_variant_spacing_vote(attempts, ocr_lang)
+    if spaced and (not agreement["trusted"] or (
+        spaced["agreement_count"] >= agreement["agreement_count"]
+        and _unknown_source_words(spaced["word_signature"]) < unknown
+    )):
+        return spaced
+    return agreement
+
+
 def recover_source_with_rapidocr_variants(
     original_bgr,
     group,
@@ -8885,6 +9043,8 @@ def recover_source_with_rapidocr_variants(
     page_index=None,
     engine=None,
     max_variants=RAPIDOCR_SOURCE_RECOVERY_MAX_VARIANTS,
+    page_groups=None,
+    prefer_detail=False,
 ):
     """Bounded local source recovery for unusable segmented OCR.
 
@@ -8909,6 +9069,7 @@ def recover_source_with_rapidocr_variants(
         "group_id": getattr(group, "group_id", ""),
         "region_id": getattr(group, "region_id", ""),
         "crop_box": [int(value) for value in crop_box],
+        "boundary_coordinates": "page_xywh",
         "source_image_hash": source_hash,
         "max_variants": int(max_variants),
         "engine": "rapidocr",
@@ -8920,19 +9081,32 @@ def recover_source_with_rapidocr_variants(
     if crop.size == 0:
         record["reason"] = "empty_source_crop"
         return record
-    owned_engine = engine is None
+    own_boxes = [line.box for line in _cleanup_lines_for_group(group)]
+    neighbor_lines = [(line.box, neighbor.group_id) for neighbor in (page_groups or ())
+                      if neighbor is not group and neighbor.group_id != group.group_id
+                      for line in _cleanup_lines_for_group(neighbor) if _box_overlap_fraction(line.box, crop_box) > 0]
+    gx, gy, gw, gh = group.box
+    # Allow a missed continuation just outside the original ink bbox.
+    margin = max((min(box[2:]) for box in own_boxes), default=0) * 1.5
+    continuation_box = (gx - margin, gy - margin, gw + 2 * margin, gh + 2 * margin)
     if engine is None:
         engine = OCREngine(ocr_lang, engine="rapidocr", fallback_engine="")
-    for variant in rapidocr_source_recovery_variants(crop)[: int(max_variants)]:
+    for variant in rapidocr_source_recovery_variants(crop, prefer_detail=prefer_detail)[: int(max_variants)]:
+        excluded = []
         try:
             lines = _rapidocr_detect_source_variant(
                 engine,
                 variant["image"],
                 page_index=page_index,
             )
+            lines = [_source_variant_page_line(line, crop_box, variant["image"].shape) for line in lines]
+            error = ""
+            if page_groups is not None:
+                lines, excluded, error = _owned_source_variant_lines(
+                    lines, own_boxes, neighbor_lines, continuation_box,
+                )
             text = _source_recovery_text(lines)
             confidence = _source_recovery_confidence(lines)
-            error = ""
         except Exception as exc:  # noqa: BLE001 - recovery must fail closed.
             lines = []
             text = ""
@@ -8945,19 +9119,16 @@ def recover_source_with_rapidocr_variants(
             "word_signature": _source_recovery_word_signature(text),
             "confidence": round(float(confidence), 4),
             "boundaries": _source_recovery_boundaries(lines),
+            "excluded_lines": excluded,
             "error": error,
         })
-    agreement = _source_recovery_agreement(record["attempts"])
+    agreement = _source_recovery_observed_agreement(record["attempts"], ocr_lang)
     record.update(agreement)
-    if record.get("trusted"):
-        group.canonical_source_text = str(record.get("canonical_source") or "")
-        group.source_repairs = tuple()
-        group.source_recovery = dict(record)
-        for line in group.lines:
-            initial_engine = (line.metadata or {}).get("initial_ocr_engine") or line.engine
-            mark_ocr_line_recovered(line, "rapidocr", initial_ocr_engine=initial_engine)
-    elif owned_engine:
-        group.source_recovery = dict(record)
+    if ("ambiguous_word_boundaries" in group.quality_reasons and record.get("trusted")
+            and _ambiguous_source_boundaries(record.get("canonical_source"), group.detected_proper_names or ())):
+        record.update(trusted=False, reason="ambiguous_word_boundaries")
+    if not record.get("trusted"):
+        record["canonical_source"] = ""
     return record
 
 
@@ -9189,15 +9360,23 @@ def reconcile_recovery_lines(predecessor_lines, candidate_lines):
     )
 
 
+def _record_accepted_source_variant(group, vote):
+    group.canonical_source_text = clean_ocr_text(str(vote["canonical_source"]))
+    group.source_repairs = ()
+    group.source_recovery = dict(vote)
+    for line in group.lines:
+        initial_engine = (line.metadata or {}).get("initial_ocr_engine") or line.engine
+        mark_ocr_line_recovered(line, "rapidocr", initial_ocr_engine=initial_engine)
+
+
 def _adopt_variant_vote(group, vote):
     """Make a trusted variant vote the group's source, on the group and its lines.
 
     The lines carry it too because a page whose other regions accepted a re-read
     is regrouped from its lines afterwards (``apply_variant_votes``).
     """
-    canonical = clean_ocr_text(str(vote.get("canonical_source") or ""))
-    group.source_recovery = dict(vote)
-    group.canonical_source_text = canonical
+    _record_accepted_source_variant(group, vote)
+    canonical = group.canonical_source_text
     group.text = canonical
     group.quality_score, group.quality_reasons = score_group_ocr_quality(group)
     marker = {"id": f"{id(group)}:{canonical}", "canonical_source": canonical,
@@ -9227,9 +9406,8 @@ def resolve_split_word_ambiguity(original_bgr, groups, ocr_lang, page_index=None
             continue
         if engine is None:
             engine = OCREngine(ocr_lang, engine="rapidocr", fallback_engine="")
-        probe = TextGroup(group_id=group.group_id, lines=list(group.lines), text=group.text)
         vote = recover_source_with_rapidocr_variants(
-            original_bgr, probe, ocr_lang, page_index=page_index, engine=engine
+            original_bgr, group, ocr_lang, page_index=page_index, engine=engine, page_groups=groups,
         )
         canonical = clean_ocr_text(str(vote.get("canonical_source") or ""))
         own = len(_source_recovery_normalized(group.text))
@@ -9279,6 +9457,8 @@ def apply_rapidocr_region_recovery(
     to have. Paddle is never invoked, no page or chapter is reprocessed, and a
     second bad reading is reported rather than silently preferred.
     """
+    from komyst.ocr import ocr_models
+
     lines = list(raw_lines or [])
     if not _rapidocr_recovery_enabled():
         return lines, []
@@ -9434,6 +9614,12 @@ def apply_rapidocr_region_recovery(
             != _source_recovery_word_signature(split_glued_source_words(recovery_raw))
         )
         credible_alternative = float(candidate.quality_score) >= float(group.quality_score)
+        lexical_warning = "cross_line_lexical_confidence_disagreement"
+        repeated_lexical_warning = (
+            not materially_variant and ocr_models.source_is_english(ocr_lang)
+            and lexical_warning in (group.quality_reasons or ())
+            and lexical_warning in (candidate.quality_reasons or ())
+        )
         # The crop reaches past the region; a re-read with clearly more letters
         # than the region holds took a neighbour's line with it ("COMEON,
         # CHEERS!" -> "ON A DAY SIHI COME ON, CHEERS!"), duplicating it.
@@ -9442,14 +9628,12 @@ def apply_rapidocr_region_recovery(
             record["reason"] = "recovery_reads_beyond_region"
             record_count("rapidocr_recovery.retry_rejected", page_index=page_index)
             continue
-        if materially_variant:
-            # Two reads disagree: let the bounded variant vote decide instead of
-            # sending the region to review (or keeping a worse primary). Only an
-            # agreement of independent reads (or a strictly cleaner one, see
-            # _lexical_variant_winner) is adopted; anything else falls through
-            # to the rules below unchanged.
+        if materially_variant or repeated_lexical_warning:
+            # Repeated confidence warnings still call for different evidence
+            # even when the original pair happens to contain the same words.
             vote = recover_source_with_rapidocr_variants(
-                original_bgr, group, ocr_lang, page_index=page_index, engine=engine
+                original_bgr, group, ocr_lang, page_index=page_index, engine=engine, page_groups=groups,
+                prefer_detail=repeated_lexical_warning,
             )
             record["variant_vote"] = {
                 "trusted": bool(vote.get("trusted")),
@@ -9463,13 +9647,21 @@ def apply_rapidocr_region_recovery(
             own = len(_source_recovery_normalized(group.text))
             voted = len(_source_recovery_normalized(vote.get("canonical_source") or ""))
             if voted > own * 1.3 + 4:
-                vote["trusted"] = False
                 record["variant_vote"]["trusted"] = False
                 record["variant_vote"]["reason"] = "vote_reads_beyond_region"
-            if vote.get("trusted") and str(vote.get("canonical_source") or "").strip():
+                record["reason"] = "vote_reads_beyond_region"
+                record_count("rapidocr_recovery.retry_rejected", page_index=page_index)
+                continue
+            voted_source = str(vote.get("canonical_source") or "").strip()
+            same_disputed_source = (repeated_lexical_warning and _source_recovery_normalized(voted_source)
+                                    == pair_attempts[0]["normalized_text"])
+            if vote.get("trusted") and same_disputed_source:
+                record["variant_vote"].update(trusted=False, reason="repeat_of_quality_warning_source")
+            if vote.get("trusted") and voted_source and not same_disputed_source:
                 vote["rejected_recovery"] = record["rejected_recovery_observation"]
                 _adopt_variant_vote(group, vote)
-                record["reason"] = "variant_vote_resolved_disagreement"
+                record["reason"] = ("variant_vote_resolved_quality_warning" if repeated_lexical_warning
+                                    else "variant_vote_resolved_disagreement")
                 record_count("rapidocr_recovery.variant_vote_resolved", page_index=page_index)
                 continue
         if materially_variant and credible_alternative:
@@ -9559,13 +9751,21 @@ def apply_rapidocr_region_recovery(
 
 def enforce_rapidocr_quality_gate(groups, page_index=None):
     """Hold back any region that still fails the policy after its last attempt."""
-    if not _rapidocr_recovery_enabled():
-        return []
+    recovery_enabled = _rapidocr_recovery_enabled()
     blocked = []
     warning_accepted = 0
     recoverable = 0
     for group in groups:
         recovery = getattr(group, "source_recovery", {}) or {}
+        if "ambiguous_word_boundaries" in (group.quality_reasons or ()) and not recovery.get("trusted"):
+            group.manual_review_required = True
+            group.quality_evidence = {
+                **(group.quality_evidence or {}),
+                "ocr_source_suspicious": True,
+                "source_recovery_reason": "ambiguous_word_boundaries",
+            }
+        if not recovery_enabled:
+            continue
         # A material variant disagreement is source-authority failure, not a
         # cosmetic warning.  Do not send an explicitly untrusted reconstruction
         # into the normal provider path; preserve it for review instead.
@@ -13395,16 +13595,26 @@ def _retry_unknown_target_words(group, translator, force, retry_records, fidelit
         group.translation_candidate = candidate
         group.translation_validation_reason = "unknown_target_word_retry_ok"
     else:
-        repaired = portuguese_words.restore_corrupted_source_words(group.translation, source, unknown)
+        chapter_names = _group_validation_allowed_proper_names(group).chapter_known
+        confirmed_names = [name for name in name_spans if _name_token_of(name) in chapter_names]
+        repaired = portuguese_words.restore_corrupted_source_words(
+            group.translation, source, unknown, confirmed_names=confirmed_names,
+        )
         if repaired != group.translation:
             ok, _reason = validate_translation_text(
                 source, repaired, group.classification,
                 _group_validation_allowed_proper_names(group), required_name_spans=name_spans)
-            if (ok and len(portuguese_words.unknown_target_words(repaired, source)) < len(unknown)
-                    and not _chapter_consistency_reason(ledger, group.text, repaired)):
-                group.translation = repaired
-                group.translation_candidate = repaired
-                group.translation_validation_reason = "unknown_target_word_restored_from_source"
+            if (not ok or len(portuguese_words.unknown_target_words(repaired, source)) >= len(unknown)
+                    or _chapter_consistency_reason(ledger, group.text, repaired)):
+                return
+            if fidelity_check is not None:
+                prior_review = group.semantic_review_reason
+                if fidelity_check(repaired):
+                    group.semantic_review_reason = prior_review
+                    return
+            group.translation = repaired
+            group.translation_candidate = repaired
+            group.translation_validation_reason = "unknown_target_word_restored_from_source"
 
 
 NATURALIZATION_ELIGIBILITY_SIGNALS = frozenset({
@@ -13791,10 +14001,10 @@ def _suspicious_tokens_confirmed_by_reads(group, reason, source_recovery_context
     context = _source_recovery_context(source_recovery_context, group)
     if not tokens or not context or context.get("original_bgr") is None:
         return False
-    probe = TextGroup(group_id=group.group_id, lines=list(group.lines), text=group.text)
     record = recover_source_with_rapidocr_variants(
-        context["original_bgr"], probe, context.get("ocr_lang", "eng"),
+        context["original_bgr"], group, context.get("ocr_lang", "eng"),
         page_index=context.get("page_index"), engine=context.get("engine"),
+        page_groups=context.get("page_groups"),
     )
     reads = [
         re.sub(r"[^A-Z]", "", str(attempt.get("text") or "").upper())
@@ -13822,14 +14032,16 @@ def _ensure_local_source_recovery_before_retry(group, reason, source_recovery_co
         context.get("ocr_lang", "eng"),
         page_index=context.get("page_index"),
         engine=context.get("engine"),
+        page_groups=context.get("page_groups"),
         max_variants=context.get(
             "max_variants",
             RAPIDOCR_SOURCE_RECOVERY_MAX_VARIANTS,
         ),
     )
-    group.source_recovery = dict(record or {})
+    if record and not recovery and not record.get("trusted"):
+        group.source_recovery = dict(record)
     if record and record.get("trusted") and str(record.get("canonical_source") or "").strip():
-        group.canonical_source_text = str(record.get("canonical_source") or "")
+        _record_accepted_source_variant(group, record)
     return record
 
 
@@ -22108,22 +22320,18 @@ def _balloon_shape_layout(draw, text, font, area, center, spacing, stroke_width)
                 bands.append((y1, left, right))
             if not bands:
                 continue
-            words_Work = list(words)
             placed, cursor = [], 0
             for y1, left, right in bands:
                 line_words = []
                 band_w = right - left + 1
-                while cursor < len(words_Work) and measure(line_words + [words_Work[cursor]]) <= band_w:
-                    line_words.append(words_Work[cursor])
+                while cursor < len(words) and measure(line_words + [words[cursor]]) <= band_w:
+                    line_words.append(words[cursor])
                     cursor += 1
-                if not line_words and cursor < len(words_Work) and len(words_Work[cursor]) >= 6:
-                    chunks = _split_long_word(draw, words_Work[cursor], font, max(12, band_w - 2 * stroke_width))
-                    if len(chunks) > 1 and measure([chunks[0]]) <= band_w:
-                        line_words.append(chunks[0])
-                        words_Work[cursor : cursor + 1] = chunks
-                        cursor += 1
+                if not line_words:
+                    break
                 placed.append((line_words, y1, left, right))
-            if cursor < len(words_Work) or any(not item[0] for item in placed):
+            # The caller tries smaller sizes when a band cannot hold a full word.
+            if len(placed) != len(bands) or cursor < len(words):
                 continue
             layout = []
             inside = True

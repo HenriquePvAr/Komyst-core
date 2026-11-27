@@ -56,6 +56,27 @@ class RetryUnknownTargetWordsTests(unittest.TestCase):
         ob._retry_unknown_target_words(_group("ESTAVA ESPERANDO."), translator, False, [])
         self.assertEqual(translator.calls, [])
 
+    def test_local_name_restoration_must_pass_fidelity(self):
+        original = "VOU FALAR COM SONGOMA."
+        repaired = "VOU FALAR COM SONGHWA."
+        group = _group(original)
+        group.text = "I WILL TALK TO SONGHWA."
+        group.detected_proper_names = ["Songhwa"]
+        checked = []
+
+        def reject_fidelity(candidate):
+            checked.append(candidate)
+            group.semantic_review_reason = "test_rejection"
+            return "test_rejection"
+
+        ob._retry_unknown_target_words(group, _Translator(""), False, [], fidelity_check=reject_fidelity)
+        self.assertEqual(checked, [repaired])
+        self.assertEqual(group.translation, original)
+        self.assertEqual(group.semantic_review_reason, "")
+
+        ob._retry_unknown_target_words(group, _Translator(""), False, [], fidelity_check=lambda _: "")
+        self.assertEqual(group.translation, repaired)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -558,6 +558,24 @@ def test_translation_follows_the_balloon_shape_and_avoids_neighbours():
     assert shaped is not None and not shaped[150, 60]             # the other text's place stays free
 
 
+def test_curved_balloon_shrinks_instead_of_slicing_a_word_at_the_edge():
+    from PIL import Image, ImageDraw
+
+    area = np.zeros((220, 260), np.uint8)
+    cv2.ellipse(area, (130, 110), (55, 75), 0, 0, 360, 1, -1)
+    draw = ImageDraw.Draw(Image.new("RGB", (260, 220)))
+    text = "VAMOS ENCONTRAR OUTRA SOLUÇÃO."
+    font = ob.get_font(ob.config.FONT_PATH, 19, role="regular", text=text)
+    layout = ob._balloon_shape_layout(draw, text, font, area > 0, (130, 110), 2, 0)
+    assert layout is None or " ".join(line for line, *_ in layout) == text
+    for size in range(18, 11, -1):
+        font = ob.get_font(ob.config.FONT_PATH, size, role="regular", text=text)
+        layout = ob._balloon_shape_layout(draw, text, font, area > 0, (130, 110), 2, 0)
+        if layout:
+            break
+    assert layout and " ".join(line for line, *_ in layout) == text
+
+
 def test_mostly_digit_lines_with_real_words_are_kept():
     assert ob._holds_real_word("56,984 Won")
     assert ob._holds_real_word("AccountNo.!!-22334444")

@@ -1711,13 +1711,28 @@ def suggest_english_word(token):
 
 
 def segment_compact_english_word(token):
+    from komyst.review.region_taxonomy import (
+        _is_clause_marker, ambiguous_word_boundaries, is_english_word, segment_words, word_zipf,
+    )
+
     token_text = str(token or "")
     alpha = re.sub(r"[^A-Za-z]", "", token_text)
     if len(alpha) < 4 or _looks_like_proper_name(token_text):
         return "", 0.0
     lower = alpha.lower()
-    if lower in COMMON_ENGLISH_WORDS:
+    if lower in COMMON_ENGLISH_WORDS or is_english_word(lower):
         return "", 0.0
+    # Repeated short sounds can look like a run of English function words.
+    if re.fullmatch(r"([a-z]{1,2})\1{2,}", lower):
+        return "", 0.0
+
+    exact_words = segment_words(alpha) if not word_zipf(lower) else None
+    if exact_words and ambiguous_word_boundaries(exact_words):
+        return "", 0.0
+    # Require grammatical evidence before accepting a split the compact
+    # vocabulary did not already support. A compound noun can also split exactly.
+    if exact_words and len(exact_words) > 1 and any(map(_is_clause_marker, exact_words)):
+        return " ".join(exact_words).lower(), 1.0
 
     max_word_len = max(_WORDS_BY_LENGTH) if _WORDS_BY_LENGTH else 16
     n = len(lower)
@@ -1769,6 +1784,8 @@ def segment_compact_english_word(token):
             return "", 0.0
     if average_len < 2.2 and not single_positions:
         return "", 0.0
+    if exact_words and len(exact_words) > 1:
+        return " ".join(exact_words).lower(), 1.0
     confidence = min(1.0, score / max(1.0, len(words) * 1.45))
     return " ".join(words), confidence
 
@@ -1790,6 +1807,8 @@ def hyphenated_name_tokens(text):
 
 
 def _repair_tokens_with_generic_vocabulary(text):
+    from komyst.review.region_taxonomy import is_english_word
+
     source_text = str(text or "")
     parts = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?|\d+|[^A-Za-z\d]+", source_text)
     protected_vocatives = _potential_vocative_tokens(source_text) | hyphenated_name_tokens(source_text)
@@ -1802,7 +1821,7 @@ def _repair_tokens_with_generic_vocabulary(text):
             continue
         if part.upper() in protected_vocatives:
             continue
-        if _looks_like_proper_name(part):
+        if _looks_like_proper_name(part) or is_english_word(part):
             continue
 
         segmented, segment_score = segment_compact_english_word(part)

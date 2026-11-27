@@ -95,7 +95,7 @@ class OcrSelectiveRetryTests(unittest.TestCase):
         # finds nothing, or - as verified against the real repair engine - it
         # finds a "correction" that changes letters). Either outcome must
         # leave the source untouched rather than ship a guess.
-        source = "CHECK YOURATTRIBUTES ANDASPECT."
+        source = "CHECK YOURATTRIBUTES HAVETHESEPLNKSCOME."
         result = srr.retry_ocr_region(source)
         self.assertFalse(result.changed)
         self.assertEqual(result.repaired_text, source)

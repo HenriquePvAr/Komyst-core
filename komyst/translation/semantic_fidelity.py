@@ -530,13 +530,21 @@ _TARGET_NEGATIONS = frozenset({
 
 # "a nobody" is a noun ("um ninguem"), not a verbal negation.
 _NOBODY_NOUN = re.compile(r"\b(?:a|an|some)\s+nobody\b")
+# An explicit label introduces a numbered reference. After an arbitrary word,
+# "no." may be a negative answer before a new sentence beginning with a number.
+_NUMBER_ABBREVIATION = re.compile(
+    r"\b(article|case|chapter|edition|entry|episode|exercise|form|issue|item|line|model|"
+    r"order|page|question|record|room|route|section|station|task|technique|ticket|unit|version|volume)"
+    r"[ \t]+no\.[ \t]*(?=\d)"
+)
 
 
 def _negation_asymmetry(source, candidate):
     source = _NOBODY_NOUN.sub(" ", _fold(source))
+    source = _NUMBER_ABBREVIATION.sub(r"\1 ", source)
     source_words = _words(source)
     source_negated = any(word in _SOURCE_NEGATIONS for word in source_words) or bool(
-        re.search(r"\bn['’]t\b", _fold(source))
+        re.search(r"\bn['’]t\b", source)
     )
     if not source_negated:
         return False

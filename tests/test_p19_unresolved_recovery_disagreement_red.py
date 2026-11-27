@@ -40,6 +40,36 @@ class _RejectedRecoveryEngine:
 
 
 class P19UnresolvedRecoverySafetyRedTests(unittest.TestCase):
+    def test_repeated_line_confidence_conflict_requires_new_detailed_evidence(self):
+        for voted, accepted in [("SHE WAS ABOLT TO LEAVE.", False), ("SHE WAS ABOUT TO LEAVE.", True)]:
+            with self.subTest(voted=voted):
+                reading = "SHE WAS A BOLT TO LEAVE."
+                primary_line = _line(reading, 0.9)
+                candidate_line = _line(reading, 0.91)
+                groups = [TextGroup(group_id=name, lines=[line], text=reading, classification="speech",
+                                    inside_balloon_like_region=True, source_engine="rapidocr")
+                          for name, line in [("PRIMARY", primary_line), ("CANDIDATE", candidate_line)]]
+                for group in groups:
+                    group.quality_score = 0.58
+                    group.quality_reasons = ["cross_line_lexical_confidence_disagreement"]
+                primary, candidate = groups
+                with (
+                    patch.object(config, "OCR_ENGINE", "rapidocr"),
+                    patch.object(config, "RAPIDOCR_REGION_RECOVERY", True),
+                    patch.object(ocr_balloon, "OCREngine", _RejectedRecoveryEngine(candidate_line)),
+                    patch.object(ocr_balloon, "_candidate_groups_for_fallback", return_value=[candidate]),
+                    patch.object(ocr_balloon, "recover_source_with_rapidocr_variants", return_value={
+                        "trusted": True, "canonical_source": voted, "agreement_count": 2,
+                        "reason": "variant_agreement",
+                    }) as vote,
+                ):
+                    _, records = apply_rapidocr_region_recovery(
+                        np.full((160, 420, 3), 255, dtype=np.uint8), [primary_line], [primary], "eng", 1,
+                    )
+                self.assertTrue(vote.call_args.kwargs["prefer_detail"])
+                self.assertEqual(records[0]["variant_vote"]["trusted"], accepted)
+                self.assertEqual(primary.text, voted if accepted else reading)
+
     def test_rejected_credible_variant_is_not_silently_accepted(self):
         primary_text = "INTIME,THE AWAKENEDBECAME HUMANITY'SHOPE,"
         recovery_text = "IN TimE, ThE AWAKENED BECAME HuMANITY'S HOPE,"

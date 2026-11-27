@@ -4017,6 +4017,7 @@ def run_benchmark(args):
                     "original_bgr": state["original_bgr"],
                     "ocr_lang": ocr_lang,
                     "page_index": state["index"],
+                    "page_groups": state["groups"],
                 }
                 for state in analyzable_states
                 for group in state.get("translatable_groups", [])
