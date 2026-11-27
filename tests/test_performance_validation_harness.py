@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 import tools.harnesses.performance_validation_harness as harness
 import komyst.commands.start_tradutor as start_tradutor
@@ -25,10 +28,44 @@ def test_deterministic_translator_is_local_and_never_http():
     assert translator.stats["api_requests"] == 0
 
 
+def test_controlled_translation_requires_matching_page_and_source(tmp_path):
+    page = tmp_path / "original.png"
+    pixels = b"reference image"
+    page.write_bytes(pixels)
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(json.dumps({"page_sha256": hashlib.sha256(pixels).hexdigest(),
+                                   "translations": {"Other realm": "Outro reino"}}), encoding="utf-8")
+    translator = harness.DeterministicLocalTranslator(harness._load_translation_fixture(fixture, [page]))
+    assert translator.translate_many(["Other realm", "Another realm"]) == ["Outro reino", ""]
+    page.write_bytes(b"different image")
+    with pytest.raises(ValueError, match="translation_fixture_page_mismatch"):
+        harness._load_translation_fixture(fixture, [page])
+
+
 def test_internal_child_dispatches_harness():
     with mock.patch("tools.harnesses.performance_validation_harness.main", return_value=0) as entry:
         assert start_tradutor._run_internal_child("performance-validation", []) == 0
     entry.assert_called_once_with([])
+
+
+def test_chapter_context_replay_uses_disposable_same_chapter_copy(tmp_path):
+    from komyst.export.output_manifest import sanitize_source_url
+    from komyst.pipeline.session_context import CONTEXT_VERSION, SessionContextStore
+
+    url = "https://example.org/read/chapter-one"
+    original = tmp_path / "historical.json"
+    copy = tmp_path / "session_context.json"
+    content = json.dumps({"version": CONTEXT_VERSION, "chapter_url": sanitize_source_url(url),
+                          "term_bindings": {"NAME": {"source": "NAME", "target": "Name", "kind": "proper_name"}}})
+    original.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="chapter_context_identity_or_version_mismatch"):
+        harness._stage_chapter_context(original, "https://example.org/read/chapter-two", copy)
+    assert not copy.exists()
+    assert harness._stage_chapter_context(original, url, copy) == hashlib.sha256(content.encode()).hexdigest()
+    store = SessionContextStore(copy, url)
+    store.prepare([])
+    assert store.term_bindings()["NAME"]["kind"] == "proper_name"
+    assert original.read_text(encoding="utf-8") == content
 
 
 def test_summary_uses_unavailable_for_unmeasured_metrics():

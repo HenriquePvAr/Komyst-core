@@ -7,12 +7,14 @@ it never changes the production provider or exposes a UI entry point.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import time
 from importlib import import_module
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlparse
@@ -42,8 +44,10 @@ class DeterministicLocalTranslator:
     model = "deterministic-local"
     provider_name = "deterministic-local"
 
-    def __init__(self) -> None:
+    def __init__(self, fixture=None) -> None:
         self.force_cache = False
+        self.fixture = fixture
+        self.fixture_matches = []
         self.calls: list[list[str]] = []
         self.stats = {
             "provider_name": self.provider_name,
@@ -62,9 +66,18 @@ class DeterministicLocalTranslator:
         self.stats["translation_batches"] += 1
         self.stats["successful_batches"] += 1
         self.stats["api_texts"] += len(values)
+        if self.fixture is not None:
+            return [self._fixture_target(text) for text in values]
         return [f"[LOCAL {index + 1}] {text}" for index, text in enumerate(values)]
 
-    def translate_strict(self, *_args, **_kwargs):
+    def _fixture_target(self, source):
+        target = self.fixture.get(source, "")
+        self.fixture_matches.append({"source": source, "target": target, "matched": source in self.fixture})
+        return target
+
+    def translate_strict(self, source, *_args, **_kwargs):
+        if self.fixture is not None:
+            return self._fixture_target(str(source or ""))
         raise AssertionError("deterministic-local translator must not retry")
 
     def set_detected_names(self, _names):
@@ -83,7 +96,37 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--translation-mode", choices=("deterministic-local",), required=True)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--translation-fixture", type=Path,
+                        help="Optional offline translations for exactly one verified input page")
+    parser.add_argument("--chapter-url", help="Original chapter identity for offline replay")
+    parser.add_argument("--chapter-context", type=Path, help="Chapter context to replay on a disposable copy")
     return parser
+
+
+def _load_translation_fixture(path, pages):
+    if len(pages) != 1:
+        raise ValueError("translation_fixture_requires_one_page")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("page_sha256") != hashlib.sha256(pages[0].read_bytes()).hexdigest():
+        raise ValueError("translation_fixture_page_mismatch")
+    translations = payload.get("translations")
+    if not isinstance(translations, dict) or any(not isinstance(target, str) for target in translations.values()):
+        raise ValueError("invalid_translation_fixture")
+    return translations
+
+
+def _stage_chapter_context(source, chapter_url, destination):
+    from komyst.export.output_manifest import sanitize_source_url
+    from komyst.pipeline.session_context import CONTEXT_VERSION
+
+    payload = source.read_bytes()
+    saved = json.loads(payload)
+    identity = sanitize_source_url(chapter_url)
+    if not identity or saved.get("chapter_url") != identity or saved.get("version") != CONTEXT_VERSION:
+        raise ValueError("chapter_context_identity_or_version_mismatch")
+    with destination.open("xb") as target:
+        target.write(payload)
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _nvidia_preflight(config_module=None) -> dict:
@@ -367,14 +410,25 @@ def run(parsed: argparse.Namespace) -> int:
         input_folder, snapshot_root, snapshot_id=(parsed.run_id or "performance_validation")[:64]
     )
     reference = local_folder_input.local_source_reference(snapshot.analysis.source_fingerprint)
-    translator = DeterministicLocalTranslator()
+    fixture_path = getattr(parsed, "translation_fixture", None)
+    fixture = _load_translation_fixture(fixture_path, pages) if fixture_path else None
+    chapter_url = getattr(parsed, "chapter_url", None)
+    chapter_context = getattr(parsed, "chapter_context", None)
+    if (chapter_url or chapter_context) and not fixture_path:
+        raise ValueError("chapter_replay_requires_translation_fixture")
+    context_path = output_folder / "session_context.json"
+    context_sha256 = None
+    if chapter_context:
+        context_sha256 = _stage_chapter_context(chapter_context, chapter_url, context_path)
+    translator = DeterministicLocalTranslator(fixture)
     args = SimpleNamespace(
-        url=reference, max_images=len(pages), full=False, debug_folder=str(output_folder / "debug"),
+        url=chapter_url or reference, max_images=len(pages), full=False, debug_folder=str(output_folder / "debug"),
         keep_debug=False, fast=False, benchmark=True, force=True, force_download=True,
         page_indices="", output_folder=str(output_folder), ocr_engine=parsed.ocr_mode,
-        use_context=False, session_context_path=str(output_folder / "session_context.json"),
+        use_context=bool(chapter_context), session_context_path=str(context_path),
         source_candidate_ids=[], local_manifest_path=str(snapshot.manifest_path),
         translation_provider="komyst_backend", job_run_id=parsed.run_id or "performance-validation",
+        output_profile="professional_qc" if fixture_path else None,
     )
     old_workers = os.environ.get("PIPELINE_PAGE_WORKERS")
     old_ocr = os.environ.get("OCR_ENGINE")
@@ -409,12 +463,45 @@ def run(parsed: argparse.Namespace) -> int:
     def materialize_for_harness(manifest_path, target_folder, **kwargs):
         return original_materialize(manifest_path, target_folder, output_root=Path(target_folder).parent, **kwargs)
     started = time.perf_counter()
+    import onnxruntime
+    from komyst.translation import semantic_fidelity
+
+    session_init = onnxruntime.InferenceSession.__init__
+    onnx_models = {}
+    fidelity_decisions = []
+    evaluate_fidelity = semantic_fidelity.evaluate_local_fidelity
+
+    def observe_fidelity(source, candidate, **kwargs):
+        finding = evaluate_fidelity(source, candidate, **kwargs)
+        if fixture_path:
+            fidelity_decisions.append({
+                "source": source, "candidate": candidate,
+                "detected_names": list(kwargs.get("proper_names") or ()),
+                "ledger_entities": list(kwargs.get("protected_entities") or ()),
+                "page_context": list(kwargs.get("context_texts") or ()),
+                "status": finding.status, "reason": finding.reason(),
+            })
+        return finding
+
+    def observe_session(session, path_or_bytes, *session_args, **kwargs):
+        session_init(session, path_or_bytes, *session_args, **kwargs)
+        if isinstance(path_or_bytes, (str, os.PathLike)) and Path(path_or_bytes).is_file():
+            path = Path(path_or_bytes).resolve()
+            providers = session.get_providers()
+            key = (str(path), tuple(providers))
+            if key not in onnx_models:
+                with path.open("rb") as model:
+                    onnx_models[key] = {"path": str(path), "sha256": hashlib.file_digest(model, "sha256").hexdigest(),
+                                        "providers": providers}
+
     try:
         with mock.patch.object(local_folder_input, "LOCAL_SNAPSHOT_ROOT", snapshot_root), \
              mock.patch.object(local_folder_input, "materialize_snapshot", side_effect=materialize_for_harness), \
              mock.patch.object(benchmark_pipeline, "_download_with_cache", side_effect=download_canonical_golden), \
              mock.patch.object(benchmark_pipeline, "_resolve_translation_runtime", return_value=(translator, "eng")), \
-             mock.patch.object(benchmark_pipeline, "resolve_provider_provenance", return_value={}):
+             mock.patch.object(benchmark_pipeline, "resolve_provider_provenance", return_value={}), \
+             mock.patch.object(semantic_fidelity, "evaluate_local_fidelity", observe_fidelity), \
+             mock.patch.object(onnxruntime.InferenceSession, "__init__", observe_session):
             report = benchmark_pipeline.run_benchmark(args)
     finally:
         finished = time.perf_counter()
@@ -429,6 +516,18 @@ def run(parsed: argparse.Namespace) -> int:
         report.setdefault("performance_clock", {})["absolute_offsets_available"] = True
     summary = _build_summary(report, started, finished, timeline)
     _write_json(output_folder / "report.json", report)
+    _write_json(output_folder / "frozen_evidence.json", {
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "executable": sys.executable,
+        "hardware_profile": getattr(config, "HARDWARE_PROFILE_STATE", {}),
+        "ocr_english_profile_requested": getattr(config, "OCR_ENGLISH_PROFILE", ""),
+        "onnxruntime_version": onnxruntime.__version__,
+        "onnx_models": list(onnx_models.values()),
+        "translation_mode": "controlled_fixture" if fixture_path else "deterministic-local",
+        "translation_calls": translator.fixture_matches,
+        "chapter_context_sha256": context_sha256,
+        "fidelity_decisions": fidelity_decisions,
+    })
     _write_json(output_folder / "performance_timeline.json", timeline)
     _write_json(output_folder / "performance_summary.json", summary)
     # Keep a sanitized copy under the normal runtime root so the existing
