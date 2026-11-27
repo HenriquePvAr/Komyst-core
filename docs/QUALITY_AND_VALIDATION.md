@@ -86,6 +86,16 @@ descrita em [Clean strategy](architecture/clean_strategy.md). O fallback para Pa
 
 A seleção considera score de qualidade, confidence, coerência lexical e penalidades do candidato. Confidence alta isolada não garante vitória. O sinal de discordância lexical entre linhas, por exemplo, combina contexto confiável e queda relativa de confidence para pedir comparação entre engines.
 
+Antes da votação de recuperação, as coordenadas de cada variante voltam ao sistema da página.
+A propriedade considera a união das caixas de cada grupo, inclusive as linhas reservadas para
+limpeza. Interseções entre caixas contam uma vez. Uma linha atribuída a outro grupo fica no
+diagnóstico do recorte, fora da transcrição votada. Uma leitura que mistura donos ou carece de
+uma linha ancorada no próprio grupo perde o voto. Uma continuação próxima da borda pode entrar
+quando não pertence a um vizinho e a leitura também reconhece conteúdo da região. Se as
+variantes discordam apenas por espaços ausentes, a forma escolhida precisa ter sido lida
+diretamente por ao menos uma delas. A fonte canônica, os reparos e a proveniência só mudam
+após a aceitação do chamador.
+
 Quando uma frase longa de fala/narração tem OCR suspeito, mas ainda preserva forma de
 story text com pontuação, o pipeline pode roteá-la ao tradutor em vez de preservá-la crua.
 Isso não declara a região limpa: a evidência `ocr_source_suspicious` segue com o grupo, e
@@ -101,6 +111,15 @@ O reparo em modo `conservative` trata padrões estruturais limitados, como junç
 - não substitui diretamente um candidato por uma resposta conhecida;
 - preserva texto original, texto reparado e motivo;
 - pode ser rejeitado quando piora a qualidade.
+
+Na segmentação inglesa, palavras inteiras reconhecidas pelo léxico são preservadas. Para texto
+colado, o reparo prefere recuperar fronteiras sem mudar as letras. Uma separação que o vocabulário
+compacto ainda não sugeria precisa de evidência gramatical, pois um substantivo composto também
+pode ser dividido em palavras válidas. Uma proposta que altera letras continua sujeita à
+concordância de outro motor antes de se tornar texto canônico. Quando as mesmas letras permitem
+outra fronteira lexical bem atestada, o reparo dos tokens colados mantém o trecho. O grupo
+registra `ambiguous_word_boundaries`, pede releitura no RapidOCR e fica sinalizado para revisão
+quando a ambiguidade permanece. A elegibilidade para tradução segue o portão de qualidade.
 
 ## Classificação antes da tradução
 
@@ -150,6 +169,40 @@ O fluxo é:
 6. se nenhuma cumprir, preservar o source, guardar a tradução rejeitada e marcar revisão manual.
 
 Os registros incluem candidate, razão, tentativa e resultado. Eles alimentam o relatório de qualidade e a agregação de itens multilíngues.
+
+A verificação de negação distingue a abreviação numérica inglesa `no.` após um rótulo explícito
+de numeração. Uma resposta negativa que termina a frase mantém o alerta mesmo quando a frase
+seguinte começa com um número. O reparo lexical da tradução só restaura termos com evidência como
+nome no capítulo e correspondência inteira na fonte. Combinações de palavras inglesas coladas
+são excluídas, e a substituição passa pela validação textual, de consistência e de fidelidade.
+
+Na recuperação do OCR, uma variante pode corroborar uma leitura observada com espaços quando
+tem os mesmos caracteres e preserva todos os limites já lidos. A confirmação não pode partir
+uma palavra reconhecida nem votar em mais de uma segmentação. Uma alternativa só substitui
+um voto já confiável se tiver pelo menos a mesma concordância e menos palavras desconhecidas.
+Se duas leituras inglesas repetem um alerta de divergência de confiança entre linhas, o voto
+limitado usa também uma imagem 3× com nitidez leve, dentro do mesmo orçamento de variantes.
+A repetição dos mesmos caracteres não resolve o alerta. A geometria, a origem das linhas e
+o registro de rejeição continuam sujeitos às verificações de adoção.
+
+O pacote local de validação aceita respostas de tradução de controle para uma única página por
+vez. O harness exige o SHA-256 da imagem e a correspondência exata do texto de entrada. Ele usa
+o pipeline real para OCR, limpeza e diagramação, registra os modelos ONNX carregados, seus hashes
+e providers, e roda sem chamar um provedor de tradução. A análise de imagens nesse modo comprova
+a execução local do pacote e a resposta de controle, com a homologação do provedor em separado.
+
+O encaixe dentro de balões curvos testa palavras inteiras em cada faixa da área útil. Quando
+uma faixa não comporta a palavra, o encaixe testa outro arranjo ou reduz a fonte dentro do piso
+existente. Os recortes do Murim 201 mostraram por que vale checar o texto diagramado mesmo quando
+o indicador de estouro é zero.
+
+Quando uma região já foi confirmada como `proper_name_only`, o registro do capítulo considera
+um nome de palavra única sem a pontuação externa do letreiramento. A grafia precisa continuar
+presente no candidato válido. Um termo apenas observado, um nome trocado e uma leitura sem
+evidência de nome continuam sem autoridade. Na validação local, o harness pode reabrir uma
+cópia do contexto histórico para a identidade do capítulo, sempre com uma única imagem e uma
+resposta de controle conferidas pela fixture. Uma imagem isolada continua sujeita ao detector
+conservador de nomes quando falta a evidência do capítulo.
 
 ### Decisão de render por região
 

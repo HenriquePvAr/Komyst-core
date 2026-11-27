@@ -4,7 +4,7 @@
 window.BOARD = {
   title: 'Komyst · Quadro',
   subtitle: 'Komyst',
-  updatedAt: '2026-11-18',
+  updatedAt: '2026-11-26',
   repoUrl: 'https://github.com/HenriquePvAr/Komyst',
   defaultBranch: 'main',
   columns: [
@@ -27,6 +27,26 @@ window.BOARD = {
     none:   'sem código',
   },
   cards: [
+    {
+      id: 'OCR-TRANSLATION-FIDELITY-20261126',
+      title: 'Preservar sentido no reparo do OCR e da tradução',
+      domain: 'pipeline',
+      column: 'dev',
+      env: 'local',
+      updated: '2026-11-26',
+      summary: 'TESTED_FROZEN em seis originais do Murim 201 com hashes históricos. Candidato local sobre b6cd70e, SHA-256 do EXE 75b6d65113fcf74aa05c2b352c0f5dd0aaf7c79c761fd1b1afe2b7a9deb69461. RapidOCR PP-OCRv4 com DirectML.',
+      risk: 'P56/B2 foi diagramado com o contexto histórico reconstruído pelo registro do capítulo. Na página isolada, source_ocr_suspicious:SONGHWA permanece. As revisões de outras regiões e a homologação do provedor continuam abertas.',
+      delivered: [
+        'Restauração lexical exige evidência de nome e passa novamente pelo controle de fidelidade.',
+        'No EXE, P8 separou COLLAPSED de BUT, P29 recuperou ABOUT TO com duas variantes, P49 manteve outro reino, P53 preservou DEMÔNICAS e P59 manteve nº 18.',
+        'A diagramação tenta reduzir a fonte nos balões curvos antes de partir palavras. P49/B7 e P53/B1 corrigidos. As seis imagens limpas mantiveram os mesmos pixels.',
+        'P56/B2 confirmado em novo EXE local SHA-256 a1b98d30525fdeeee87934ae1ce829ca2b8b807a3ecb0125ac53ccceae538dd2. B1 manteve sua fala. A arte limpa é idêntica antes e depois.'
+      ],
+      pending: [
+        'Rever a fala P53/B2, a classificação dos emblemas de P29/P49 e o OCR de P59/B1.',
+        'Homologar a chamada ao provedor e o cartão autenticado do app em rodada separada.'
+      ]
+    },
     {
       id: 'STAGE5-7SOURCES-SPEED-LEVE-20261118',
       title: 'Etapa 5 — Auditoria visual/semântica nas 7 fontes (KO/ES/JA/EN), aceleração de OCR/CLEAN/tipografia e medição real do HARDWARE_PROFILE=leve',
