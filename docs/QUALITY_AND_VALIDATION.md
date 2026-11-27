@@ -180,6 +180,12 @@ Na recuperação do OCR, uma variante pode corroborar uma leitura observada com 
 tem os mesmos caracteres e preserva todos os limites já lidos. A confirmação não pode partir
 uma palavra reconhecida nem votar em mais de uma segmentação. Uma alternativa só substitui
 um voto já confiável se tiver pelo menos a mesma concordância e menos palavras desconhecidas.
+Nas decisões por espaços, `agreement_count` e `average_confidence` descrevem as leituras que
+observaram a separação. `compact_support_count` conta as leituras que corroboram os caracteres.
+A confiança observada da separação precisa cumprir o mínimo existente da votação.
+O candidato inglês é examinado pela própria ambiguidade, qualquer que tenha sido o motivo da
+releitura. Se trouxer uma dúvida nova, a fonte anterior e sua proveniência são preservadas e a
+revisão acompanha as linhas remanescentes após o reagrupamento.
 Se duas leituras inglesas repetem um alerta de divergência de confiança entre linhas, o voto
 limitado usa também uma imagem 3× com nitidez leve, dentro do mesmo orçamento de variantes.
 A repetição dos mesmos caracteres não resolve o alerta. A geometria, a origem das linhas e
@@ -190,6 +196,8 @@ vez. O harness exige o SHA-256 da imagem e a correspondência exata do texto de 
 o pipeline real para OCR, limpeza e diagramação, registra os modelos ONNX carregados, seus hashes
 e providers, e roda sem chamar um provedor de tradução. A análise de imagens nesse modo comprova
 a execução local do pacote e a resposta de controle, com a homologação do provedor em separado.
+O arquivo `frozen_evidence.json` acompanha os demais arquivos copiados pelo harness para a
+pasta de diagnósticos da execução.
 
 O encaixe dentro de balões curvos testa palavras inteiras em cada faixa da área útil. Quando
 uma faixa não comporta a palavra, o encaixe testa outro arranjo ou reduz a fonte dentro do piso

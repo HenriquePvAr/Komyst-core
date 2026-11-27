@@ -56,6 +56,7 @@ from komyst.ocr.ocr_balloon import (
     analyze_image_array,
     apply_rapidocr_region_recovery,
     apply_variant_votes,
+    carry_source_variant_review,
     resolve_split_word_ambiguity,
     apply_selective_ocr_fallbacks,
     apply_speech_container_reocr,
@@ -2666,12 +2667,14 @@ def process_pre_translation_page(
                 page_index=state["index"],
                 items=len(recovery_lines),
             ):
+                previous_groups = groups
                 candidates, groups = analyze_image_array(
                     original,
                     recovery_lines,
                     page_index=state["index"],
                     ocr_lang=ocr_lang,
                 )
+                carry_source_variant_review(previous_groups, groups)
                 apply_variant_votes(groups)
     with _rapidocr_section():
         resolve_split_word_ambiguity(original, groups, ocr_lang, state["index"])
@@ -2713,12 +2716,14 @@ def process_pre_translation_page(
                 page_index=state["index"],
                 items=len(fallback_lines),
             ):
+                previous_groups = groups
                 candidates, groups = analyze_image_array(
                     original,
                     fallback_lines,
                     page_index=state["index"],
                     ocr_lang=ocr_lang,
                 )
+                carry_source_variant_review(previous_groups, groups)
             state["ocr_metadata"] = {
                 **state.get("ocr_metadata", {}),
                 "selective_fallbacks": selective_records,

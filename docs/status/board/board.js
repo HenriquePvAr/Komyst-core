@@ -48,6 +48,21 @@ window.BOARD = {
       ]
     },
     {
+      id: 'OCR-SPACING-REVIEW-20261126',
+      title: 'Confiança de fronteiras de palavras na releitura do OCR',
+      domain: 'pipeline',
+      column: 'dev',
+      env: 'local',
+      updated: '2026-11-26',
+      summary: 'TESTED_OFFLINE sobre ca3c77b. A confiança e a contagem de fronteiras vêm das variantes que observaram os espaços. A ambiguidade recém-introduzida mantém a fonte anterior e segue para revisão.',
+      risk: 'Ensaios com variantes controladas e diagnóstico do harness em Python. A evidência física anterior da P56/B2 com contexto continua registrada no card de fidelidade.',
+      delivered: [
+        'Reproduzidas e corrigidas a promoção de SAYS HE a partir de 0,54 e a adoção ambígua de SAYSHE após releitura.',
+        'A cópia de diagnósticos inclui frozen_evidence.json, verificado byte a byte.'
+      ],
+      pending: []
+    },
+    {
       id: 'STAGE5-7SOURCES-SPEED-LEVE-20261118',
       title: 'Etapa 5 — Auditoria visual/semântica nas 7 fontes (KO/ES/JA/EN), aceleração de OCR/CLEAN/tipografia e medição real do HARDWARE_PROFILE=leve',
       domain: 'pipeline',

@@ -7,8 +7,10 @@ import test_support._test_bootstrap as _test_bootstrap  # noqa: F401
 
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 import komyst.config.settings as config
 import komyst.ocr.ocr_balloon as ocr_balloon
@@ -40,6 +42,66 @@ class _RejectedRecoveryEngine:
 
 
 class P19UnresolvedRecoverySafetyRedTests(unittest.TestCase):
+    def test_new_ambiguity_from_real_variant_vote_preserves_source_and_requires_review(self):
+        text = "DID YOU juST SAY SHE CAN DO IT?"
+        compact = "DID YOU JUST SAYSHE CAN DO IT?"
+        line = _line(text, 0.95)
+        line.metadata = {"ocr_line_id": "original", "ocr_lang": "eng"}
+        primary = TextGroup(group_id="original", lines=[line], text=text, classification="speech", source_engine="rapidocr")
+        primary.canonical_source_text = text
+        primary.source_repairs = ("previous_repair",)
+        previous_recovery = {"trusted": True, "canonical_source": text}
+        primary.source_recovery = previous_recovery.copy()
+        primary.quality_score, primary.quality_reasons = score_group_ocr_quality(primary)
+        self.assertIn("short_malformed_case_ocr_artifact", primary.quality_reasons)
+        self.assertNotIn("ambiguous_word_boundaries", primary.quality_reasons)
+        candidate = TextGroup(group_id="candidate", lines=[_line(compact, 0.95)], text=compact,
+                              classification="speech", source_engine="rapidocr")
+        candidate.quality_score, candidate.quality_reasons = score_group_ocr_quality(candidate)
+        page = Image.new("RGB", (420, 160), "white")
+        font = ImageFont.truetype(str(Path(__file__).resolve().parents[1] / "assets/fonts/patrickhand-regular.ttf"), 18)
+        ImageDraw.Draw(page).text((20, 26), text, font=font, fill="black")
+        image = np.asarray(page)
+        x, y, w, _ = ocr_balloon._fallback_crop_box(primary, image.shape)
+
+        def read(pixels, **_kwargs):
+            scale = pixels.shape[1] // w
+            lx, ly, lw, lh = line.box
+            return [_line(compact, 0.95, tuple(value * scale for value in (lx - x, ly - y, lw, lh)))]
+
+        class StubRapidOCR:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            detect_lines = staticmethod(read)
+            _detect_with_rapidocr = staticmethod(read)
+
+        with (
+            patch.object(config, "OCR_ENGINE", "rapidocr"),
+            patch.object(config, "RAPIDOCR_REGION_RECOVERY", True),
+            patch.object(ocr_balloon, "OCREngine", StubRapidOCR),
+            patch.object(ocr_balloon, "_candidate_groups_for_fallback", return_value=[candidate]),
+        ):
+            lines, [record] = apply_rapidocr_region_recovery(image, [line], [primary], "eng", 1)
+            enforce_rapidocr_quality_gate([primary])
+            rebuilt = TextGroup(group_id="regrouped", lines=[line], text=text, classification="speech", source_engine="rapidocr")
+            rebuilt.quality_score, rebuilt.quality_reasons = score_group_ocr_quality(rebuilt)
+            ocr_balloon.carry_source_variant_review([primary], [rebuilt])
+            ocr_balloon.apply_variant_votes([rebuilt])
+            enforce_rapidocr_quality_gate([rebuilt])
+
+        self.assertEqual(record["reason"], "ambiguous_word_boundaries")
+        self.assertFalse(record["variant_vote"]["trusted"])
+        self.assertEqual((primary.text, primary.canonical_source_text), (text, text))
+        self.assertEqual(primary.source_repairs, ("previous_repair",))
+        self.assertEqual(primary.source_recovery, previous_recovery)
+        self.assertIs(lines[0], line)
+        self.assertEqual(line.metadata, {"ocr_line_id": "original", "ocr_lang": "eng"})
+        self.assertTrue(primary.manual_review_required)
+        self.assertEqual(primary.quality_evidence["source_recovery_reason"], "ambiguous_word_boundaries")
+        self.assertTrue(rebuilt.manual_review_required)
+        self.assertEqual(rebuilt.quality_evidence["source_recovery_reason"], "ambiguous_word_boundaries")
+
     def test_repeated_line_confidence_conflict_requires_new_detailed_evidence(self):
         for voted, accepted in [("SHE WAS ABOLT TO LEAVE.", False), ("SHE WAS ABOUT TO LEAVE.", True)]:
             with self.subTest(voted=voted):

@@ -536,7 +536,7 @@ def run(parsed: argparse.Namespace) -> int:
     from komyst.runtime.runtime_paths import runtime_root
     export_root = runtime_root() / "performance_validation" / (parsed.run_id or "run")
     export_root.mkdir(parents=True, exist_ok=True)
-    for artifact in ("report.json", "performance_timeline.json", "performance_summary.json",
+    for artifact in ("report.json", "frozen_evidence.json", "performance_timeline.json", "performance_summary.json",
                      "quality_report.json", "run_manifest.json", "ocr_line_provenance.json"):
         source = output_folder / artifact
         if source.is_file():

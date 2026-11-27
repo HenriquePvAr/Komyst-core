@@ -317,7 +317,45 @@ class RapidOCRSourceRecoveryTests(unittest.TestCase):
                      "word_signature": ob._source_recovery_word_signature(text)} for text in reads]
         vote = ob._source_recovery_observed_agreement(attempts, "eng")
         self.assertEqual(vote["canonical_source"], "SAY IT WITHOUT HESITATION.")
-        self.assertEqual(vote["agreement_count"], 2)
+        self.assertEqual(vote["agreement_count"], 1)
+        self.assertEqual(vote["compact_support_count"], 1)
+
+    def test_weak_observed_space_cannot_borrow_confidence_from_compact_reads(self):
+        compact = "DID YOU JUST SAYSHE CAN DO IT?"
+        bad_split = "DID YOU JUST SAYS HE CAN DO IT?"
+        reads = [(compact, 0.95), (compact, 0.95), (bad_split, 0.54)]
+        attempts = [dict(text=text, confidence=confidence,
+                         normalized_text=ob._source_recovery_normalized(text),
+                         word_signature=ob._source_recovery_word_signature(text)) for text, confidence in reads]
+        self.assertEqual(ob._source_recovery_agreement([attempts[-1]] * 2)["reason"], "low_variant_confidence")
+        vote = ob._source_recovery_observed_agreement(attempts, "eng")
+        self.assertEqual((vote["canonical_source"], vote["reason"], vote["agreement_count"], vote["average_confidence"]),
+                         (compact, "variant_agreement", 2, 0.95))
+        group = _group(compact, "")
+        group.quality_score, group.quality_reasons = ob.score_group_ocr_quality(group)
+        engine = mock.Mock()
+        engine.detect_lines.side_effect = [[_line(text, confidence=confidence)] for text, confidence in reads]
+        recovery = ob.recover_source_with_rapidocr_variants(
+            np.full((180, 420, 3), 255, dtype=np.uint8), group, "eng", engine=engine, max_variants=3,
+        )
+        self.assertFalse(recovery["trusted"])
+        self.assertEqual((recovery["canonical_source"], recovery["reason"], recovery["agreement_count"],
+                          recovery["average_confidence"]), ("", "ambiguous_word_boundaries", 2, 0.95))
+        ob.enforce_rapidocr_quality_gate([group])
+        self.assertTrue(group.manual_review_required)
+
+        valid_split = "DID YOU JUST SAY SHE CAN DO IT?"
+        valid = dict(text=valid_split, confidence=0.95,
+                     normalized_text=ob._source_recovery_normalized(valid_split),
+                     word_signature=ob._source_recovery_word_signature(valid_split))
+        for confidence in (0.95, 0.55):
+            vote = ob._source_recovery_observed_agreement([*attempts[:2], {**valid, "confidence": confidence}], "eng")
+            self.assertTrue(vote["trusted"])
+            self.assertEqual((vote["canonical_source"], vote["reason"], vote["agreement_count"],
+                              vote["compact_support_count"], vote["average_confidence"]),
+                             (valid_split, "spacing_corroborated_variant_agreement", 1, 2, confidence))
+        disputed = ob._source_recovery_observed_agreement([*attempts[:2], valid, {**attempts[-1], "confidence": 0.95}], "eng")
+        self.assertEqual(disputed["canonical_source"], compact)
 
     def test_spacing_vote_cannot_split_an_observed_dictionary_word(self):
         reads = ["THERE IS ANOTHER WAY.", "THERE IS A NOT HER WAY."]
@@ -326,6 +364,29 @@ class RapidOCRSourceRecoveryTests(unittest.TestCase):
                      "word_signature": ob._source_recovery_word_signature(text)} for text in reads]
         vote = ob._source_recovery_observed_agreement(attempts, "eng")
         self.assertFalse(vote["trusted"])
+        agreed = ob._source_recovery_observed_agreement([attempts[0], *attempts], "eng")
+        self.assertTrue(agreed["trusted"])
+        self.assertEqual(agreed["canonical_source"], reads[0])
+
+    def test_ambiguous_primary_only_recovers_when_variants_resolve_it(self):
+        compact = "DID YOU JUST SAYSHE CAN DO IT?"
+        resolved = "DID YOU JUST SAY SHE CAN DO IT?"
+        image = np.full((180, 420, 3), 255, dtype=np.uint8)
+        group = _group(compact, "")
+        group.quality_score, group.quality_reasons = ob.score_group_ocr_quality(group)
+        self.assertIn("ambiguous_word_boundaries", group.quality_reasons)
+        for text in (compact, resolved):
+            with self.subTest(text=text):
+                engine = mock.Mock()
+                engine.detect_lines.return_value = [_line(text)]
+                vote = ob.recover_source_with_rapidocr_variants(image, group, "eng", engine=engine, max_variants=2)
+                self.assertEqual(vote["trusted"], text == resolved)
+                self.assertEqual(vote["canonical_source"], resolved if text == resolved else "")
+                self.assertEqual(vote["reason"], "variant_agreement" if text == resolved else "ambiguous_word_boundaries")
+        ob._adopt_variant_vote(group, vote)
+        ob.enforce_rapidocr_quality_gate([group])
+        self.assertEqual(group.text, resolved)
+        self.assertFalse(group.manual_review_required)
 
     def test_variant_voting_excludes_neighbor_but_keeps_unclaimed_edge_line(self):
         image = np.full((320, 430, 3), 255, dtype=np.uint8)

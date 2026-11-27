@@ -8987,13 +8987,16 @@ def _source_variant_spacing_vote(attempts, ocr_lang):
     from itertools import accumulate
 
     observed = []
+    direct_confidences = {}
     for attempt in attempts:
         words = attempt["text"].casefold().split()
         edges = list(accumulate(map(len, words)))
         observed.append((attempt, "".join(words), words, edges))
+        key = (attempt["normalized_text"], attempt["word_signature"])
+        direct_confidences.setdefault(key, []).append(float(attempt.get("confidence") or 0.0))
 
     normalized = []
-    supported = set()
+    compact_support = {}
     for attempt, compact, words, edges in observed:
         refinements = {}
         original_edges = set(edges)
@@ -9009,12 +9012,20 @@ def _source_variant_spacing_vote(attempts, ocr_lang):
             refinements[candidate["word_signature"]] = candidate
         if len(refinements) == 1:
             signature, candidate = next(iter(refinements.items()))
-            attempt = {**attempt, "text": candidate["text"], "word_signature": signature}
-            supported.add((attempt["normalized_text"], signature))
+            key = (candidate["normalized_text"], signature)
+            direct = direct_confidences[key]
+            # Count spellings as corroboration, but use only observed boundary
+            # confidence for the existing agreement and lexical tie-break gates.
+            attempt = {**attempt, "text": candidate["text"], "normalized_text": key[0],
+                       "word_signature": signature, "confidence": sum(direct) / len(direct)}
+            compact_support[key] = compact_support.get(key, 0) + 1
         normalized.append(attempt)
     result = _source_recovery_agreement(normalized)
-    if result["trusted"] and (result.get("normalized_source"), result.get("word_signature")) in supported:
-        result["reason"] = "spacing_corroborated_variant_agreement"
+    key = (result.get("normalized_source"), result.get("word_signature"))
+    if result["trusted"] and key in compact_support and result["reason"] != "order_independent_variant_agreement":
+        direct = direct_confidences[key]
+        result.update(reason="spacing_corroborated_variant_agreement", agreement_count=len(direct),
+                      average_confidence=round(sum(direct) / len(direct), 4), compact_support_count=compact_support[key])
         return result
     return None
 
@@ -9028,7 +9039,7 @@ def _source_recovery_observed_agreement(attempts, ocr_lang):
         return agreement
     spaced = _source_variant_spacing_vote(attempts, ocr_lang)
     if spaced and (not agreement["trusted"] or (
-        spaced["agreement_count"] >= agreement["agreement_count"]
+        spaced["agreement_count"] + spaced["compact_support_count"] >= agreement["agreement_count"]
         and _unknown_source_words(spaced["word_signature"]) < unknown
     )):
         return spaced
@@ -9124,7 +9135,9 @@ def recover_source_with_rapidocr_variants(
         })
     agreement = _source_recovery_observed_agreement(record["attempts"], ocr_lang)
     record.update(agreement)
-    if ("ambiguous_word_boundaries" in group.quality_reasons and record.get("trusted")
+    from komyst.ocr import ocr_models
+
+    if (ocr_models.source_is_english(ocr_lang) and record.get("trusted")
             and _ambiguous_source_boundaries(record.get("canonical_source"), group.detected_proper_names or ())):
         record.update(trusted=False, reason="ambiguous_word_boundaries")
     if not record.get("trusted"):
@@ -9364,6 +9377,7 @@ def _record_accepted_source_variant(group, vote):
     group.canonical_source_text = clean_ocr_text(str(vote["canonical_source"]))
     group.source_repairs = ()
     group.source_recovery = dict(vote)
+    group.quality_evidence.pop("source_variant_ambiguity_pending", None)
     for line in group.lines:
         initial_engine = (line.metadata or {}).get("initial_ocr_engine") or line.engine
         mark_ocr_line_recovered(line, "rapidocr", initial_ocr_engine=initial_engine)
@@ -9379,9 +9393,7 @@ def _adopt_variant_vote(group, vote):
     canonical = group.canonical_source_text
     group.text = canonical
     group.quality_score, group.quality_reasons = score_group_ocr_quality(group)
-    marker = {"id": f"{id(group)}:{canonical}", "canonical_source": canonical,
-              "reason": str(vote.get("reason") or ""),
-              "agreement_count": int(vote.get("agreement_count") or 0)}
+    marker = {**_source_variant_decision(vote), "id": f"{id(group)}:{canonical}", "canonical_source": canonical}
     for line in group.lines:
         line.metadata = {**(line.metadata or {}), "variant_vote": marker}
 
@@ -9425,6 +9437,20 @@ def resolve_split_word_ambiguity(original_bgr, groups, ocr_lang, page_index=None
     return resolved
 
 
+def _source_variant_decision(vote):
+    return {key: vote[key] for key in ("trusted", "reason", "canonical_source", "agreement_count",
+                                      "average_confidence", "compact_support_count") if key in vote}
+
+
+def carry_source_variant_review(previous_groups, groups):
+    """Carry a rejected variant's review signal on surviving lines after regrouping."""
+    pending_line_ids = {id(line) for group in previous_groups
+                        if group.quality_evidence.get("source_variant_ambiguity_pending") for line in group.lines}
+    for group in groups:
+        if any(id(line) in pending_line_ids for line in group.lines):
+            group.quality_evidence["source_variant_ambiguity_pending"] = True
+
+
 def apply_variant_votes(groups):
     """Re-apply trusted votes to groups rebuilt from exactly the voted lines."""
     for group in groups:
@@ -9432,9 +9458,7 @@ def apply_variant_votes(groups):
         if not votes or not all(votes) or len({vote["id"] for vote in votes}) != 1:
             continue
         vote = votes[0]
-        group.source_recovery = {"trusted": True, "reason": vote["reason"],
-                                 "canonical_source": vote["canonical_source"],
-                                 "agreement_count": vote["agreement_count"]}
+        group.source_recovery = _source_variant_decision(vote)
         group.canonical_source_text = vote["canonical_source"]
         group.text = vote["canonical_source"]
         group.quality_score, group.quality_reasons = score_group_ocr_quality(group)
@@ -9635,12 +9659,14 @@ def apply_rapidocr_region_recovery(
                 original_bgr, group, ocr_lang, page_index=page_index, engine=engine, page_groups=groups,
                 prefer_detail=repeated_lexical_warning,
             )
-            record["variant_vote"] = {
-                "trusted": bool(vote.get("trusted")),
-                "reason": str(vote.get("reason") or ""),
-                "canonical_source": str(vote.get("canonical_source") or ""),
-                "agreement_count": int(vote.get("agreement_count") or 0),
-            }
+            record["variant_vote"] = _source_variant_decision(vote)
+            if vote.get("reason") == "ambiguous_word_boundaries":
+                # Keep the preceding source and its provenance. The rejected
+                # candidate contributes review evidence, not a replacement.
+                group.quality_evidence["source_variant_ambiguity_pending"] = True
+                record["reason"] = vote["reason"]
+                record_count("rapidocr_recovery.retry_rejected", page_index=page_index)
+                continue
             # The crop reaches past the region; a vote that reads clearly more
             # letters than the region holds took a neighbour's line with it
             # ("COMEON, CHEERS!" -> "ON A DAY SIHL COME ON, CHEERS!").
@@ -9757,7 +9783,11 @@ def enforce_rapidocr_quality_gate(groups, page_index=None):
     recoverable = 0
     for group in groups:
         recovery = getattr(group, "source_recovery", {}) or {}
-        if "ambiguous_word_boundaries" in (group.quality_reasons or ()) and not recovery.get("trusted"):
+        unresolved_boundaries = (
+            "ambiguous_word_boundaries" in (group.quality_reasons or ())
+            or group.quality_evidence.get("source_variant_ambiguity_pending")
+        )
+        if unresolved_boundaries:
             group.manual_review_required = True
             group.quality_evidence = {
                 **(group.quality_evidence or {}),
@@ -9805,6 +9835,7 @@ def enforce_rapidocr_quality_gate(groups, page_index=None):
             continue
         if (
             recovery.get("trusted")
+            and not unresolved_boundaries
             and str(recovery.get("canonical_source") or "").strip()
             and not group.ocr_quality_blocked
         ):
