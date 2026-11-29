@@ -57,3 +57,17 @@ def _host_ram_is_not_a_test_input(monkeypatch):
 
     monkeypatch.setattr(memory_guard, "available_ram_mb", lambda: None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _host_vram_is_not_a_test_input(monkeypatch):
+    """The FLUX resident-weight floor reads the host's adapter; no test may depend on it.
+
+    ``None`` means "unmeasured", which the floor treats as permission, so every test
+    that drives the edit keeps the behaviour it had before the floor existed. Tests of
+    the floor itself patch ``vram_gb`` again, which wins over this.
+    """
+    from komyst.runtime import hardware_profile
+
+    monkeypatch.setattr(hardware_profile, "vram_gb", lambda: None)
+    yield

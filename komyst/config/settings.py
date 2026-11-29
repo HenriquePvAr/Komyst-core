@@ -475,6 +475,12 @@ FLUX_OFFLOAD_TO_CPU = _env_bool("FLUX_OFFLOAD_TO_CPU", False)
 # fall back to the bundled model either way.
 OCR_ENGLISH_PROFILE = os.getenv("OCR_ENGLISH_PROFILE", "ppocrv6_tiny").strip().lower()
 FLUX_MIN_FREE_RAM_MB = _env_int("FLUX_MIN_FREE_RAM_MB", 6000 if FLUX_OFFLOAD_TO_CPU else 1500)
+# VRAM floor for GPU-resident FLUX weights. The diffusion weights and the DirectML
+# sessions share one adapter: on a measured 7.98 GB card the edit failed its own
+# "allocated capacity check" and the pipeline process died with it -- no Python
+# exception, the job simply stopped mid-render. The floor is above that measured
+# failure and tunable; FLUX_OFFLOAD_TO_CPU=1 moves the weights out and lifts it.
+FLUX_MIN_VRAM_GB = _env_float("FLUX_MIN_VRAM_GB", 10.0)
 LAMA_MAX_CROP_PIXELS = _env_int("LAMA_MAX_CROP_PIXELS", 4_000_000)
 # Cap the longest side sent through LaMa's dense DFT MatMul graph; oversized context
 # crops are downscaled for inference and composited back strictly inside the full-res mask.

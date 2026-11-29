@@ -1420,6 +1420,12 @@ NON_NAME_SUFFIXES = (
 
 MIN_PROPER_NAME_LENGTH = 3
 MIN_STANDALONE_NAME_LENGTH = 4
+# A name plate holds a given name, optional middle names and a surname; past that
+# the region is a sentence and the model's verbatim answer stops being evidence.
+MAX_NAME_PHRASE_TOKENS = 4
+# A name plate carries only name characters: letters, spaces and the hyphen or
+# apostrophe inside a surname. Any other mark makes it a sentence.
+_NAME_PLATE_ONLY_RE = re.compile(r"[A-Za-z][A-Za-z’'\- ]*")
 
 
 def _name_token_of(raw):
@@ -1921,24 +1927,39 @@ def group_proper_name_spans(group):
 
 
 def group_has_name_only_shape(group):
-    """True when the group could be a lone name: one out-of-vocabulary token.
+    """True when the group could be a name: every token out of vocabulary.
 
     Shape alone proves nothing - a lone ordinary word has the same shape as a lone
     name - so this only says the group is worth asking about. What settles it is
     ``group_is_untranslatable_name``, which reads the model's own answer.
+
+    A full name is the same case as a lone one. "SAMUEL MURPHY" and "HAROLD ALDO
+    HUGHES" hold no ordinary word either, and the decision still rests on the model
+    returning the source after being told to translate every word. Requiring exactly
+    one token kept them out of that question entirely, so each spent a translation
+    and a retry and then landed in review as "untranslated after retries" - eight
+    such regions in one measured chapter. A phrase longer than a name plate is a
+    sentence and is not asked about.
     """
     if group.classification not in {"speech", "thought", "narration", "unknown"}:
         return False
     cleaned = clean_ocr_text(group.text)
     matches = list(re.finditer(r"[A-Za-z][A-Za-z’-]*", cleaned))
-    if len(matches) != 1:
+    if not matches or len(matches) > MAX_NAME_PHRASE_TOKENS:
         return False
-    token = _name_token_of(matches[0].group(0))
-    if len(token) < MIN_STANDALONE_NAME_LENGTH:
+    tokens = [_name_token_of(match.group(0)) for match in matches]
+    if any(len(token) < MIN_STANDALONE_NAME_LENGTH for token in tokens):
         return False
-    if _token_is_source_vocabulary(token):
+    if any(_token_is_source_vocabulary(token) for token in tokens):
         return False
-    return not _is_nonlexical_vocalization_token({token})
+    if len(tokens) > 1 and not _NAME_PLATE_ONLY_RE.fullmatch(cleaned.strip()):
+        # A name plate is bare words. "ARSKAN, WAIT!" is a sentence addressed to
+        # someone and every one of its tokens passes the vocabulary check above,
+        # which is narrower than it sounds (it admits "WAIT" and "CAPITAL"), so
+        # punctuation is what tells the two apart. The lone-token case keeps its
+        # own long-standing behaviour, where "ARSKAN..." is still a name.
+        return False
+    return not _is_nonlexical_vocalization_token(set(tokens))
 
 
 def _lone_word_is_common_or_sound(group):
@@ -1958,6 +1979,11 @@ def _lone_word_is_common_or_sound(group):
     )
 
 
+def _group_token_count(group):
+    """How many word tokens the region holds, by the same regex the shape rule uses."""
+    return len(re.findall(r"[A-Za-z][A-Za-z’-]*", clean_ocr_text(group.text)))
+
+
 def group_is_untranslatable_name(group, candidate):
     """True when the model, told to translate every word, returned the source.
 
@@ -1973,7 +1999,10 @@ def group_is_untranslatable_name(group, candidate):
     candidate = clean_ocr_text(candidate)
     if not candidate:
         return False
-    if _lone_word_is_common_or_sound(group):
+    # The guard below reads the region's first word to catch a lone "SLIP"/"WAAAH".
+    # On a name phrase that first word is a given name ("SAMUEL"), common enough to
+    # trip it while saying nothing about the phrase, so it stays on the lone case.
+    if _group_token_count(group) == 1 and _lone_word_is_common_or_sound(group):
         return False
     return _normalized_translation_text(candidate) == _normalized_translation_text(
         group.text
@@ -14164,6 +14193,7 @@ def validate_and_retry_translations(
         if "tokens" not in chapter_entities:
             chapter_entities["tokens"] = _chapter_preserved_entity_tokens(groups)
         return chapter_entities["tokens"]
+
 
     for group in groups:
         if not group.sent_to_translation:

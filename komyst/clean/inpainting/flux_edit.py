@@ -68,6 +68,35 @@ def available(*, purpose="general") -> bool:
     return memory_guard.allow("flux", settings.FLUX_MIN_FREE_RAM_MB)
 
 
+def _vram_allows_resident_weights() -> bool:
+    """Refuse a GPU-resident edit on an adapter that cannot hold it.
+
+    The diffusion weights and the DirectML sessions share one adapter. On a measured
+    7.98 GB card the edit failed its own "allocated capacity check" and took the
+    pipeline process with it: the job log stopped mid-render with no exception and the
+    chapter was left unfinished. Refusing costs those regions their generative attempt
+    and the cascade continues without it, which is what already happens whenever the
+    edit returns nothing.
+
+    Unknown VRAM keeps the previous behaviour rather than disabling a working setup,
+    and ``FLUX_OFFLOAD_TO_CPU`` moves the weights off the adapter entirely.
+    """
+    if getattr(settings, "FLUX_OFFLOAD_TO_CPU", False):
+        return True
+    floor = float(getattr(settings, "FLUX_MIN_VRAM_GB", 0.0) or 0.0)
+    if floor <= 0:
+        return True
+    try:
+        from komyst.runtime import hardware_profile
+
+        vram = hardware_profile.vram_gb()
+    except Exception:  # noqa: BLE001 - an unreadable adapter must not block the ladder
+        return True
+    if vram is None:
+        return True
+    return float(vram) >= floor
+
+
 _EDIT_CACHE = OrderedDict()
 _EDIT_LOCK = threading.Lock()
 _CALLS_LAUNCHED = 0
@@ -144,6 +173,11 @@ def flux_reference_edit(
         if _CALLS_LAUNCHED >= max(0, int(settings.GENERATIVE_INPAINT_MAX_CALLS_PER_JOB)):
             # The remaining regions follow the normal ladder without FLUX and end in review.
             metrics["reason"] = "generative_call_cap_reached"
+            return None
+        if not _vram_allows_resident_weights():
+            # Checked here and not in ``available``: the install is fine, this adapter
+            # just cannot hold the weights beside the DirectML sessions right now.
+            metrics["reason"] = "vram_below_resident_weight_floor"
             return None
         _CALLS_LAUNCHED += 1
         timeout_seconds = min(float(timeout_seconds), float(settings.GENERATIVE_INPAINT_TIMEOUT_SECONDS))
@@ -252,8 +286,12 @@ def _run_reference_edit(source, directory, prompt, steps, timeout_seconds, metri
                     stream.seek(max(0, error_path.stat().st_size-16384))
                     tail = stream.read().decode("utf8", errors="replace").lower()
                 metrics["process_failure_category"] = (
+                    # "allocated capacity check" is how the Vulkan backend reports a
+                    # graph that does not fit the adapter; it was being filed as a
+                    # generic process failure, which hid a VRAM problem as a crash.
                     "device_memory" if any(word in tail for word in
-                        ("out of memory", "out_of_device_memory", "failed to allocate"))
+                        ("out of memory", "out_of_device_memory", "failed to allocate",
+                         "allocated capacity check"))
                     else "device_lost" if "device_lost" in tail else "output_or_process_failure")
             _persist_process_failure(error_path, metrics, diagnostic_path)
             return None

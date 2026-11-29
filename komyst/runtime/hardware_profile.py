@@ -7,6 +7,7 @@ Detection never raises: unknown RAM/GPU degrades to the most conservative profil
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -43,6 +44,17 @@ PROFILE_VALUES: dict[str, dict[str, str]] = {
     },
 }
 _NOT_DEDICATED = re.compile(r"intel|basic|remote|virtual|parsec|vmware|hyper-v|citrix", re.I)
+
+
+@functools.lru_cache(maxsize=1)
+def vram_gb() -> float | None:
+    """Dedicated VRAM in GB, read once per process.
+
+    The reading shells out to nvidia-smi and the registry, so a caller that asks per
+    region (the FLUX availability check does) must not pay for it every time. The
+    adapter does not change while the process runs.
+    """
+    return _vram_gb()
 
 
 def _vram_gb() -> float | None:
