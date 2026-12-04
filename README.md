@@ -13,6 +13,9 @@ reconstrói as imagens e gera um PDF. Regiões com qualidade incerta podem exigi
 Baixe o instalador da versão Beta disponibilizada pela equipe, execute `Komyst-0.9.1-beta.18-Setup-x64.exe`
 e abra o Komyst pelo atalho criado. Entre com sua conta e a licença Beta fornecida pela equipe.
 A instalação limpa em Windows foi validada por um beta tester com a `v0.9.1-beta.18` (data não registrada).
+Essa é a versão validada; o código atual em desenvolvimento (branch `dev`) é o build `0.0.2`,
+publicado como build de teste não validado — não confunda os dois números, veja
+[Release](docs/RELEASE.md).
 Consulte o [Guia do Usuário](docs/user/GUIA_DO_USUARIO.md)
 para o primeiro acesso e a [documentação de instalação](docs/INSTALLATION.md) para detalhes técnicos.
 
@@ -20,9 +23,13 @@ para o primeiro acesso e a [documentação de instalação](docs/INSTALLATION.md
 
 Para preparar o ambiente de desenvolvimento no Windows:
 
+O código-fonte deste projeto vive no repositório `HenriquePvAr/Komyst-core`.
+Não confunda com `HenriquePvAr/Komyst`, que é o repositório público do produto/site e não
+contém o código do aplicativo.
+
 ```powershell
-git clone --branch dev https://github.com/HenriquePvAr/Komyst.git
-cd Komyst
+git clone --branch dev https://github.com/HenriquePvAr/Komyst-core.git
+cd Komyst-core
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
