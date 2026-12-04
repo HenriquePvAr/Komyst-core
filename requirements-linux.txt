@@ -1,0 +1,37 @@
+# Requisitos para rodar o Komyst no Linux (branch muse).
+#
+# Derivado de requirements.txt, mas sem o que é só Windows ou só GPU.
+# Verificado em Ubuntu 24.04, Python 3.12.3, venv limpo:
+#   - opencv-python==5.0.0.93 instala e importa (libGL.so.1 presente no sistema)
+#   - numpy / Pillow / cryptography / psutil / PyJWT / python-dotenv importam
+# O repo mira Python 3.11 no Windows; aqui foi validado o essencial em 3.12.
+# Antes de ampliar, rode: python -m pytest -q (suite hermética).
+#
+# Núcleo (importa komyst.auth e sustenta worker + UI web):
+numpy==2.3.5
+Pillow==12.3.0
+opencv-python==5.0.0.93
+python-dotenv==1.2.2
+requests==2.34.2
+tqdm==4.70.0
+psutil==7.2.2
+PyJWT==2.13.0
+cryptography==50.0.0
+nicegui==3.15.0
+
+# Opcionais, por necessidade (instale só o que for usar):
+# - pytesseract==0.3.13        # exige o binário tesseract no sistema (apt install tesseract-ocr)
+# - selenium==4.46.0           # exige navegador + driver; o download por URL pode precisar
+# - webdriver-manager==4.1.2
+# - openai==2.53.0             # só se algum provider local usar
+# - google-auth==2.56.3        # só para o transporte Google Drive (comunidade)
+# - google-auth-oauthlib==1.4.0
+# - psycopg[binary]==3.3.4     # só se usar Postgres direto
+#
+# Adiados de propósito nesta branch (não instale para o primeiro teste Linux):
+# - pywebview==6.2.1           # janela desktop; no Linux a UI abre no navegador
+# - torch==2.15.0, transformers, accelerate, sentencepiece
+#   # modelos locais / GPU; no Linux sem GPU o fallback é CPU e o download é
+#   # de ~2 GB. Só inclua depois que OCR e tradução CPU estiverem medidos.
+# - requirements/requirements-paddle.txt e requirements-rapidocr.txt:
+#   # OCR (RapidOCR/ONNX) ainda não validado no Linux; ver docs/LINUX.md.
