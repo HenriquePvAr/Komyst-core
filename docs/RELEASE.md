@@ -3,8 +3,15 @@
 O fluxo abaixo descreve os componentes de release. A versão Beta validada é `v0.9.1-beta.18`. A instalação limpa em Windows foi validada por um beta tester com a `v0.9.1-beta.18` (data não registrada).
 Este documento não autoriza criar ou publicar outra versão.
 
+**Versões — não confunda:** a `v0.9.1-beta.18` é a única versão validada por um beta tester.
+O build atual do código em `dev` é o **`0.0.2`**, publicado em 2026-11-23 como release de teste
+**não validada** em `HenriquePvAr/YomuSekai-Releases` (`Komyst-0.0.2-Setup-x64.exe`); ela substitui
+a `v0.0.1` do mesmo dia, marcada como defeituosa. O manifesto do canal Beta
+(`updates/beta/latest.json`) continua apontando para a `0.9.1-beta.18`, então a aba
+**Atualizações** oferece a beta.18 — clicar nela substitui o build 0.0.2 pelo antigo.
+
 - `PRODUCT_VERSION` e `BUILD_VERSION` são definidos em `komyst/runtime/version.py`; não mantenha
-  uma cópia manual de versões neste documento. O `BUILD_VERSION` atual é `0.9.1-beta.18`.
+  uma cópia manual de versões neste documento. O `BUILD_VERSION` atual do código em `dev` é `0.0.2`.
 
 Peças existentes no repositório (estado: código presente; build, assinatura e publicação são
 gates externos não executados aqui):
