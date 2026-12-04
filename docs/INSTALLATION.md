@@ -2,6 +2,8 @@
 
 Para usar a Beta, baixe `Komyst-0.9.1-beta.18-Setup-x64.exe` pelo canal indicado pela equipe e
 execute-o. A instalação limpa dessa versão foi validada por um beta tester (data não registrada).
+Essa `v0.9.1-beta.18` é a versão validada; o build atual do código em desenvolvimento (`dev`) é
+o `0.0.2`, publicado como build de teste não validado (veja [Release](RELEASE.md)).
 O procedimento abaixo é exclusivamente para preparar um ambiente de
 desenvolvimento a partir do código-fonte.
 
@@ -30,8 +32,8 @@ O suporte end-to-end de Linux e macOS ainda não foi validado. O launcher possui
 ## Desenvolvimento: clonar o repositório
 
 ```powershell
-git clone --branch dev https://github.com/HenriquePvAr/komyst.git
-cd Komyst
+git clone --branch dev https://github.com/HenriquePvAr/Komyst-core.git
+cd Komyst-core
 ```
 
 ## 2. Criar o ambiente virtual
@@ -215,7 +217,10 @@ Esses comandos confirmam importação e testes offline; não validam a chave de 
 python desktop_app.py
 ```
 
-O shell desktop cria a janela nativa e hospeda a UI local em WebView2. Para executar somente o
+O shell desktop cria a janela nativa e hospeda a UI local em WebView2. O comando canônico para
+subir worker e interface juntos é `python start_tradutor.py` (ver [README](../README.md));
+a tradução exige login e o worker em execução — a interface sozinha não traduz.
+Para executar somente o
 servidor de UI durante desenvolvimento, use o procedimento em [Desenvolvimento](DEVELOPMENT.md);
 o endereço loopback não substitui a janela do aplicativo no uso desktop. Abra sempre **`http://127.0.0.1:8080`**, não `http://localhost:8080`: a origem permitida no projeto Supabase Auth (`SUPABASE_SITE_URL`/`SUPABASE_REDIRECT_URL`) é `127.0.0.1`, e o login pode falhar em outra origem. O servidor da UI não abre navegador nem imprime a URL (`ui.run(show=False)` em `komyst/ui/app.py`); o shell desktop (`python desktop_app.py`) já abre a janela em `http://127.0.0.1:<porta>/`.
 
@@ -227,6 +232,11 @@ login: o backend autenticado executa o DeepL no servidor.
 ```powershell
 python run_webtoon.py "<URL_DO_CAPITULO>" --mode quality --no-context
 ```
+
+> **A CLI sozinha não traduz.** `run_webtoon.py` sem um job do worker não consegue traduzir
+> (`job_id_required`: só o worker fornece o job). O caminho canônico para traduzir é a
+> interface/worker via `python start_tradutor.py`. Use a CLI com `TRANSLATION_ENABLED=false`
+> apenas para checar limpeza, sem tradução.
 
 RapidOCR é o engine primário nos dois modos e a validação de OCR pós-render fica ligada
 em ambos. O modo `fast` (somente CLI) mantém os fallbacks pesados desativados; o modo

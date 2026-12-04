@@ -98,6 +98,8 @@ A configuração de referência usa 32 GB de RAM e uma RX 6600 de 8 GB; em compu
 
 Baixe `Komyst-0.9.1-beta.18-Setup-x64.exe` pelo canal Beta indicado pela equipe e execute o
 instalador. A instalação dessa versão em Windows limpo foi validada por um beta tester (data não registrada).
+Essa é a versão validada do instalador; builds de desenvolvimento mais recentes (por exemplo, o
+`0.0.2`) são builds de teste não validados e não são distribuídos por este guia.
 Você não precisa instalar Python nem configurar
 o ambiente de desenvolvimento.
 
@@ -834,7 +836,7 @@ As mensagens abaixo são as que o programa realmente mostra.
 | *Seu acesso à versão beta expirou.* / *...foi revogado.* | O acesso Beta terminou | Fale com quem coordena a Beta para renovar |
 | *Seu acesso atual não permite iniciar esta tradução.* | Sua conta não tem permissão para esta ação | Fale com quem coordena a Beta |
 | *Este dispositivo não está autorizado para esta conta.* / *O limite de dispositivos autorizados foi atingido.* | O computador não está liberado para a sua conta | Fale com quem coordena a Beta |
-| *Configure o arquivo .env e a NVIDIA_API_KEY antes de processar.* | Falta configurar a chave do serviço de tradução | Peça ajuda a quem preparou sua instalação. **Observação:** esta mensagem cita um serviço antigo; o serviço padrão hoje é o DeepL |
+| *Configure o arquivo .env e a NVIDIA_API_KEY antes de processar.* | O programa cita um serviço antigo; jobs com tradução usam o backend autenticado e não precisam de chave no seu computador | Peça ajuda a quem preparou sua instalação — não adicione nenhuma chave de tradução ao `.env`. O serviço padrão hoje é o backend autenticado (DeepL no servidor) |
 
 ### Problemas com a leitura do texto ou a tradução
 
@@ -889,15 +891,16 @@ O que a versão atual **não** promete:
 - Somente **Windows** foi testado de ponta a ponta;
 - Idioma de origem: **inglês**;
 - Idioma de destino: **português do Brasil**;
-- É necessária **internet** e uma chave válida do serviço de tradução;
+- É necessária **internet** e uma **conta Komyst com licença Beta ativa** — nenhuma chave de tradução é necessária no seu computador, porque a chave do serviço fica no servidor;
 - O **Google Chrome** pode ser necessário para capítulos vindos de um endereço (algumas fontes
   usam o navegador; outras, acesso direto);
 - Um site que passa na análise **não é necessariamente um site suportado** — sem um
   adaptador específico, o programa pode pedir sua confirmação ou recusar;
 - Sites com login, verificação anti-robô ou conteúdo protegido **não são contornados**;
 - É possível enfileirar vários capítulos; o processamento segue a capacidade/ordem da fila;
-- Efeitos sonoros conhecidos são traduzidos por padrão; os desconhecidos mantêm o letreiro
-  original;
+- Efeitos sonoros são **preservados no original por padrão**; só são traduzidos se você ligar
+  **Traduzir SFX** nas configurações. Os desconhecidos mantêm o letreiro original mesmo com a
+  opção ligada;
 - A Comunidade e o Scan Studio ainda estão **em desenvolvimento**;
 - Não há escolha de motor de tradução ou de OCR na tela;
 - **Retomar** só aparece para capítulos interrompidos que o programa confirmou como
@@ -929,9 +932,9 @@ Pode. Escolha **Pasta do capítulo** ou **Imagens** na tela de nova tradução. 
 funciona dentro do aplicativo desktop do Komyst.
 
 **Por que um efeito sonoro continuou em inglês?**
-Efeitos sonoros conhecidos viram onomatopeias em português ("BANG" → "BAM"). Quando o
-programa não conhece o som, ele mantém o letreiro original em vez de arriscar uma tradução
-literal.
+Efeitos sonoros conhecidos viram onomatopeias em português ("BANG" → "BAM") quando a opção
+**Traduzir SFX** está ligada — ela vem desligada por padrão. Quando o programa não conhece o
+som, ele mantém o letreiro original em vez de arriscar uma tradução literal.
 
 **Posso mudar o serviço de tradução?**
 Não pela tela. O serviço é o configurado para a sua instalação (padrão: **DeepL**), e o

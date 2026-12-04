@@ -42,8 +42,8 @@ Outros sistemas operacionais não fazem parte do contrato validado atual.
 ## Instalação
 
 ```powershell
-git clone --branch dev https://github.com/HenriquePvAr/komyst.git
-cd Komyst
+git clone --branch dev https://github.com/HenriquePvAr/Komyst-core.git
+cd Komyst-core
 
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
